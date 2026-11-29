@@ -124,6 +124,30 @@ def test_observation_and_parallel_claim(pilot):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("user_id,username,expected,allowed", [
+    ("123456789", "display", "<@123456789>", {"parse": [], "users": ["123456789"]}),
+    (None, "@creator", "@creator", {"parse": []}),
+    (None, None, "@pilot", {"parse": []}),
+    ("123><@&999", "everyone", "@everyone", {"parse": []}),
+])
+def test_upload_mentions_only_configured_user(pilot, upload_payload, user_id, username, expected, allowed):
+    async def run():
+        async with pilot.begin() as db:
+            sub = await db.get(u.Subscription, 1)
+            sub.discord_user_id, sub.discord_username = user_id, username
+        sent = []
+        def accept(req):
+            sent.append(upload_payload(req))
+            return httpx.Response(204)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as client:
+            assert await u.notice(client, 1, HANDLE, NEW, int(u.time.time()), "deliver") == "sent"
+            assert await u.notice(client, 1, HANDLE, NEW, int(u.time.time()), "deliver") == "duplicate"
+        assert len(sent) == 1
+        assert sent[0]["content"] == f"{expected} posted a TikTok: {u.ROOT}/@{HANDLE}/video/{NEW}"
+        assert sent[0]["allowed_mentions"] == allowed
+    asyncio.run(run())
+
+
 def test_rebaseline_and_monotonic_checkpoint(pilot):
     async def run():
         change = u.advance
