@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from .config import get_settings
 from .infrastructure.persistence.database import async_session
 from .infrastructure.persistence.models import GlobalSettings, Subscription, UploadNotice
+from .infrastructure.notify.discord import discord_mention
 from .schemas import DISCORD_WEBHOOK_RE
 
 log = logging.getLogger(__name__)
@@ -139,9 +140,14 @@ async def notice(client, sub_id, handle, vid, published, mode):
             row.status = "stale"
         else:
             try:
+                # Only a numeric Discord user ID can create a real ping. Never
+                # parse arbitrary text, roles, or @everyone from profile data.
+                user_id = (sub.discord_user_id or "").strip()
+                user_id = user_id if re.fullmatch(r"[0-9]{1,32}", user_id) else ""
+                creator = discord_mention(user_id, sub.discord_username, f"@{handle}")
                 response = await post_upload(client, url, {
-                    "content": f"@{handle} posted a TikTok: {ROOT}/@{handle}/video/{vid}",
-                    "allowed_mentions": {"parse": []},
+                    "content": f"{creator} posted a TikTok: {ROOT}/@{handle}/video/{vid}",
+                    "allowed_mentions": {"parse": [], **({"users": [user_id]} if user_id else {})},
                 })
                 if response.is_success:
                     row.status = "sent"
