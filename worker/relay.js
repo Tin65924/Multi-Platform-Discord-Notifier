@@ -100,6 +100,8 @@ export default {
     const out = new Response(respBody, { status: upstream.status });
     const ra = upstream.headers.get("retry-after");
     if (ra) out.headers.set("retry-after", ra);
+    // Distinguish a confirmed Discord 429 from an intermediary's response.
+    if (upstream.status === 429) out.headers.set("x-relay-upstream", "discord");
     return out;
   },
 };

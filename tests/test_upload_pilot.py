@@ -88,7 +88,7 @@ def test_full_flow(pilot, monkeypatch, outcome, upload_payload):
             sends.append(req)
             if outcome == "timeout":
                 raise httpx.ReadTimeout("lost response")
-            return httpx.Response(429 if outcome == "429" else 200)
+            return httpx.Response(429 if outcome == "429" else 200, headers={"x-relay-upstream":"discord"} if outcome == "429" else {})
         if "/embed/" in req.url.path:
             return html("__FRONTITY_CONNECT_STATE__", profile(ids))
         vid = req.url.path.split("/")[-1]
@@ -104,7 +104,8 @@ def test_full_flow(pilot, monkeypatch, outcome, upload_payload):
         assert len(sends) == 1
         async with pilot() as db:
             rows = (await db.scalars(select(u.UploadNotice))).all()
-            assert [(r.video_id,r.status) for r in rows] == [(NEW, {"ok":"sent","429":"rejected","timeout":"uncertain"}[outcome])]
+            assert len(rows) == 1 and rows[0].video_id == NEW
+            assert rows[0].status == {"ok":"sent","429":"retry:1400","timeout":"uncertain"}[outcome]
     asyncio.run(run())
 
 
@@ -119,8 +120,150 @@ def test_observation_and_parallel_claim(pilot):
             assert await u.notice(c, 1, HANDLE, OLD, now, "observe") == "observed"
             assert await u.notice(c, 1, HANDLE, OLD, now, "deliver") == "duplicate"
             outcomes = await asyncio.gather(*(u.notice(c, 1, HANDLE, NEW, now, "deliver") for _ in range(25)))
-            assert Counter(outcomes) == {"sent":1,"duplicate":24}
+            assert Counter(outcomes)["sent"] == 1
+            assert all(x in {"sent", "duplicate", "in_flight"} for x in outcomes)
             assert len(calls) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["date", "rate", "ambiguous"])
+def test_candidate_retries_only_when_safe(pilot, monkeypatch, upload_payload, kind):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
+    attempts = []
+    date_requests = []
+    def serve(req):
+        if req.method == "POST":
+            upload_payload(req)
+            attempts.append(clock[0])
+            if len(attempts) == 1 and kind == "rate":
+                return httpx.Response(429, headers={"retry-after":"120", "x-relay-upstream":"discord"})
+            if kind == "ambiguous":
+                raise httpx.ReadTimeout("lost response")
+            return httpx.Response(204)
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile([OLD] if clock[0] == 1000 else [NEW, OLD]))
+        date_requests.append(clock[0])
+        if kind == "date" and len(date_requests) == 1:
+            return httpx.Response(503)
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", video(NEW, 1050))
+    async def run():
+        counts = Counter()
+        for now in [1000,1100,1150,1220,1300]:
+            clock[0] = now
+            # Reopen clients to exercise durable state across process-like restarts.
+            async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as c:
+                await u.check(c, 1, HANDLE, "deliver", counts)
+        assert attempts == {"date":[1150], "rate":[1100,1220], "ambiguous":[1100]}[kind]
+        async with pilot() as db:
+            row = await db.get(u.UploadNotice, NEW)
+            assert row.status == ("uncertain" if kind == "ambiguous" else "sent")
+    asyncio.run(run())
+
+
+def test_relay_unmarked_429_is_not_retried(pilot, monkeypatch):
+    monkeypatch.setattr(u.settings, "RELAY_URL", "https://relay.example.test")
+    monkeypatch.setattr(u.settings, "RELAY_SECRET", "shared")
+    async def run():
+        calls = []
+        def respond(req):
+            calls.append(req)
+            return httpx.Response(429, headers={"retry-after":"0"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
+            now = int(u.time.time())
+            assert await u.notice(c,1,HANDLE,NEW,now,"deliver") == "uncertain"
+            assert await u.notice(c,1,HANDLE,NEW,now,"deliver") == "duplicate"
+        assert len(calls) == 1
+    asyncio.run(run())
+
+
+def test_in_flight_candidate_survives_concurrent_sweep_and_429(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+    async def serve(req):
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile([OLD] if clock[0] == 1000 else [NEW, OLD]))
+        if req.method == "GET":
+            return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", video(NEW,1050))
+        sent.append(clock[0])
+        if len(sent) == 1:
+            entered.set()
+            await release.wait()
+            return httpx.Response(429,headers={"retry-after":"10"})
+        return httpx.Response(204)
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            await u.check(client,1,HANDLE,"deliver",Counter())
+            clock[0] = 1100
+            first = asyncio.create_task(u.check(client,1,HANDLE,"deliver",Counter()))
+            await entered.wait()
+            clock[0] = 1101
+            await u.check(client,1,HANDLE,"deliver",Counter())
+            release.set()
+            await first
+            clock[0] = 1112
+            await u.check(client,1,HANDLE,"deliver",Counter())
+        assert sent == [1100,1112]
+        async with pilot() as db:
+            assert (await db.get(u.UploadNotice, NEW)).status == "sent"
+    asyncio.run(run())
+
+
+def test_unverified_old_candidate_expires_without_notification(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda:clock[0]))
+    posts = []
+    def serve(req):
+        if req.method == "POST":
+            posts.append(req)
+            return httpx.Response(204)
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__",profile([OLD] if clock[0] == 1000 else [NEW]))
+        return httpx.Response(503)
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as c:
+            for now in [1000,1100,1700,2001]:
+                clock[0]=now
+                await u.check(c,1,HANDLE,"deliver",Counter())
+        assert not posts
+        async with pilot() as db:
+            assert await db.get(u.UploadNotice,NEW) is None
+    asyncio.run(run())
+
+
+def test_many_creators_do_not_repeat_or_announce_baseline(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda:clock[0]))
+    posts = []
+    def serve(req):
+        if req.method == "POST":
+            posts.append(json.loads(req.content)["content"])
+            return httpx.Response(204)
+        parts = req.url.path.split("/")
+        handle = parts[2][1:] if parts[1] == "embed" else parts[1][1:]
+        index = int(handle[1:])
+        old = str(7000000000000000000 + index)
+        new = str(7100000000000000000 + index)
+        if parts[1] == "embed":
+            ids = [old] if clock[0] == 1000 else [new, old]
+            row = {"isReady":True,"isError":False,"userInfo":{"privateAccount":False,"uniqueId":handle,"id":str(index+100)},
+                   "videoList":[{"id":v,"authorUniqueId":handle,"privateItem":False} for v in ids]}
+            return html("__FRONTITY_CONNECT_STATE__",{"source":{"data":{"/embed/@"+handle:row}}})
+        item = {"id":new,"author":{"uniqueId":handle,"id":str(index+100)},"createTime":1050}
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__",{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":item}}}})
+    async def run():
+        async with pilot.begin() as db:
+            db.add_all(u.Subscription(id=i+10,platform="tiktok",tiktok_username=f"c{i}") for i in range(50))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as c:
+            for now in [1000,1100,1200]:
+                clock[0]=now
+                for i in range(50):
+                    await u.check(c,i+10,f"c{i}","deliver",Counter())
+        assert len(posts) == len(set(posts)) == 50
+        async with pilot() as db:
+            assert len((await db.scalars(select(u.UploadNotice))).all()) == 50
     asyncio.run(run())
 
 
@@ -153,7 +296,7 @@ def test_rebaseline_and_monotonic_checkpoint(pilot):
         change = u.advance
         assert await change(1,HANDLE,"a",[OLD],1000,"observe") is None
         assert await change(1,HANDLE,"a",[NEW],900,"observe") is None
-        assert await change(1,HANDLE,"a",[NEW],1100,"observe") == (1000,[NEW])
+        assert await change(1,HANDLE,"a",[NEW],1100,"observe") == [(NEW,1000)]
         assert await change(1,HANDLE,"b",[NEW],1200,"observe") is None
         assert await change(1,HANDLE,"b",[OLD],1300,"deliver") is None
         assert await change(1,HANDLE,"b",[PIN],2400,"deliver") is None
@@ -288,7 +431,7 @@ def test_creator_tracking_preferences(pilot, monkeypatch):
             await routes.update_style(1, SubscriptionStyleIn(track_live=False), db, actor)
         assert await repo.snapshot("tiktok") == []
         assert await repo.check_in(1, now) is None
-        assert await u.advance(1, HANDLE, "123", [NEW], 1100, "deliver") == (1000, [NEW])
+        assert await u.advance(1, HANDLE, "123", [NEW], 1100, "deliver") == [(NEW, 1000)]
         async with pilot() as db:
             await routes.update_style(1, SubscriptionStyleIn(track_live=True, track_uploads=False), db, actor)
         assert [c.id for c in await repo.snapshot("tiktok")] == [1]
