@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections import Counter
@@ -85,15 +86,46 @@ async def advance(sub_id, handle, owner, ids, now, mode):
         prior = json.loads(old) if old else {}
         if now <= prior.get("at", 0):
             return None
-        checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode)
+        continuing = (prior.get("handle") == handle and prior.get("owner") == owner
+                      and prior.get("mode") == mode and 0 < now - prior.get("at", 0) <= MAX_AGE)
+        pending = {}
+        if continuing:
+            pending = {vid: since for vid, since in prior.get("pending", {}).items()
+                       if VIDEO.fullmatch(vid) and isinstance(since, int) and 0 < now - since <= MAX_AGE}
+            for vid in ids:
+                if vid not in prior.get("ids", []):
+                    pending.setdefault(vid, prior["at"])
+        # A bounded backlog keeps long-running failures from growing without limit.
+        pending = dict(sorted(pending.items(), key=lambda item: item[1], reverse=True)[:100])
+        checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode, pending=pending)
         result = await db.execute(update(Subscription).where(
             *identity, Subscription.upload_checkpoint == old
         ).values(upload_checkpoint=json.dumps(checkpoint)))
         await db.commit()
-        if (result.rowcount != 1 or prior.get("handle") != handle or prior.get("owner") != owner
-                or prior.get("mode") != mode or now - prior["at"] > MAX_AGE):
+        if result.rowcount != 1 or not continuing:
             return None
-        return prior["at"], [vid for vid in ids if vid not in prior["ids"]]
+        return list(pending.items())
+
+
+async def discard_pending(sub_id, handle, owner, mode, vid, since):
+    """Remove only the exact resolved candidate, preserving concurrent changes."""
+    async with async_session() as db:
+        for _ in range(4):
+            old = (await db.execute(select(Subscription.upload_checkpoint).where(
+                Subscription.id == sub_id, Subscription.tiktok_username == handle,
+                Subscription.enabled.is_(True), Subscription.track_uploads.is_(True)))).scalar_one_or_none()
+            if not old:
+                return
+            checkpoint = json.loads(old)
+            if checkpoint.get("owner") != owner or checkpoint.get("mode") != mode or checkpoint.get("pending", {}).get(vid) != since:
+                return
+            del checkpoint["pending"][vid]
+            result = await db.execute(update(Subscription).where(
+                Subscription.id == sub_id, Subscription.upload_checkpoint == old
+            ).values(upload_checkpoint=json.dumps(checkpoint)))
+            await db.commit()
+            if result.rowcount == 1:
+                return
 
 
 def destination(gs):
@@ -133,7 +165,26 @@ async def notice(client, sub_id, handle, vid, published, mode):
             await db.commit()
         except IntegrityError:
             await db.rollback()
-            return "duplicate"
+            await db.refresh(sub)
+            row = await db.get(UploadNotice, vid)
+            if row and row.handle == handle and row.status == "claimed":
+                return "in_flight"
+            if not row or row.handle != handle or not row.status.startswith("retry:") or not url:
+                return "duplicate"
+            try:
+                retry_at = int(row.status[6:])
+            except ValueError:
+                return "duplicate"
+            if time.time() < retry_at:
+                return "rate_limited"
+            old_status = row.status
+            claimed = await db.execute(update(UploadNotice).where(
+                UploadNotice.video_id == vid, UploadNotice.handle == handle,
+                UploadNotice.status == old_status).values(status="claimed"))
+            await db.commit()
+            if claimed.rowcount != 1:
+                return "duplicate"
+            await db.refresh(row)
         if not url:
             return status
         if not 0 <= time.time() - published <= MAX_AGE:
@@ -151,6 +202,16 @@ async def notice(client, sub_id, handle, vid, published, mode):
                 })
                 if response.is_success:
                     row.status = "sent"
+                elif response.status_code == 429 and (not settings.RELAY_URL or response.headers.get("x-relay-upstream") == "discord"):
+                    try:
+                        delay = float(response.headers.get("retry-after", PERIOD))
+                        if not math.isfinite(delay) or delay < 0:
+                            raise ValueError("invalid retry delay")
+                    except (TypeError, ValueError, OverflowError):
+                        delay = PERIOD
+                    row.status = f"retry:{math.ceil(time.time() + max(1, min(delay, MAX_AGE)))}"
+                elif response.status_code == 429:
+                    row.status = "uncertain"
                 elif response.is_client_error:
                     row.status = "rejected"
                 else:
@@ -211,9 +272,9 @@ async def check(client, sub_id, handle, mode, counts):
     if changes is None:
         counts["baseline_or_skipped"] += 1
         return
-    since, candidates = changes
+    candidates = changes
     counts["checked"] += 1
-    for vid in candidates:
+    for vid, since in candidates:
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
             published = publication(state, handle, owner, vid)
@@ -221,9 +282,17 @@ async def check(client, sub_id, handle, mode, counts):
             counts["date_unverified"] += 1
             continue
         if since < published <= now:
-            counts[await notice(client, sub_id, handle, vid, published, mode)] += 1
+            outcome = await notice(client, sub_id, handle, vid, published, mode)
+            if outcome.startswith("retry:") or outcome in ("rate_limited", "in_flight"):
+                counts["rate_limited"] += 1
+                continue
+            counts[outcome] += 1
+        elif published > now and published <= now + PERIOD:
+            counts["date_future"] += 1
+            continue
         else:
             counts["outside_window"] += 1
+        await discard_pending(sub_id, handle, owner, mode, vid, since)
 
 
 async def upload_loop():

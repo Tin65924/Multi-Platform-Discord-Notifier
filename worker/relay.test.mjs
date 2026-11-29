@@ -55,3 +55,13 @@ test('does not expose webhook credentials in fetch error logs', async (t) => {
   assert.match(logs[0], /cloudflare_1042/);
   assert.doesNotMatch(logs[0], /private-token|discord.com/);
 });
+
+test('identifies only an upstream Discord rate limit', async (t) => {
+  const env = {RELAY_SECRET:'shared', DISCORD_WEBHOOK_URL:'https://discord.com/api/webhooks/11/live', DISCORD_UPLOAD_WEBHOOK_URL:'https://discord.com/api/webhooks/22/upload'};
+  t.mock.method(globalThis, 'fetch', async () => new Response('rate limited', {status:429, headers:{'retry-after':'5'}}));
+  const req = new Request('https://relay.test/', {method:'POST', headers:{Authorization:'Bearer shared'}, body:JSON.stringify({kind:'upload',payload:{}})});
+  const res = await worker.fetch(req,env);
+  assert.equal(res.status,429);
+  assert.equal(res.headers.get('retry-after'),'5');
+  assert.equal(res.headers.get('x-relay-upstream'),'discord');
+});
