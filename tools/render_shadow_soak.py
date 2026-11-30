@@ -64,6 +64,13 @@ async def run():
                         observation["profile"] = {"identity_match": str(user.get("uniqueId", "")).lower() == handle,
                                                   "room_id_present": bool(user.get("roomId")),
                                                   "room_id": str(user.get("roomId") or "")[:32]}
+                        room_id = observation["profile"]["room_id"]
+                        if observation["profile"]["identity_match"] and room_id.isdecimal() and int(room_id) > 0:
+                            try:
+                                observation["room_alive"] = await asyncio.wait_for(
+                                    checker._clients[0].fetch_is_live(room_id=int(room_id)), timeout=12)
+                            except Exception as exc:
+                                observation["room_alive_error"] = type(exc).__name__
                     except Exception as exc:
                         observation["profile_error"] = type(exc).__name__
                     try:
