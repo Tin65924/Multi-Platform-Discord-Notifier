@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from ..domain.entities import Creator, SweepRecord, WebhookTarget
 from ..domain.ports import LiveChecker, Notifier, ProfileLookup, SubscriptionRepo, SweepLogSink
 from ..domain.result import CheckOutcome
+from ..domain.live_title import title_eligibility
 from .notify_policy import decide_live
 
 logger = logging.getLogger(__name__)
@@ -137,9 +138,7 @@ async def run_platform_sweep(
         if result.outcome == CheckOutcome.LIVE:
             room_id = result.room_id or fallback_of(username)
             if cfg.platform == "tiktok" and cfg.title_mode != "off":
-                title = result.live_title
-                title_state = ("unverified" if not isinstance(title, str) or not title.strip()
-                               else "match" if "playtopia" in title.casefold() else "no_match")
+                title_state = title_eligibility(result.live_title)
                 logger.info("tiktok title gate user=%s result=%s mode=%s", username, title_state, cfg.title_mode)
                 if cfg.title_mode == "enforce" and title_state != "match":
                     await repo.mark_seen_live(card.id, cfg.platform, username, room_id, now)

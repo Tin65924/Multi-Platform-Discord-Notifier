@@ -119,16 +119,29 @@ def test_offline_sweep_end_to_end(db, monkeypatch):
 def test_live_notify_then_dedup(db, monkeypatch):
     from app.infrastructure.checkers.tiktok import LiveInfo
     _add_sub("live_bob")
-    out, sent = _run_poll(monkeypatch, {"live_bob": LiveInfo(True, "room7", "live_bob")})
+    out, sent = _run_poll(monkeypatch, {"live_bob": LiveInfo(True, "room7", "live_bob", live_title="Playtopia")})
     assert (out["checked"], out["notified"]) == (1, 1)
     assert len(sent) == 1
     assert _sub("live_bob")["room"] == "room7"
     # second sweep, same room -> dedup, no second send
-    out, sent = _run_poll(monkeypatch, {"live_bob": LiveInfo(True, "room7", "live_bob")})
+    out, sent = _run_poll(monkeypatch, {"live_bob": LiveInfo(True, "room7", "live_bob", live_title="Playtopia")})
     assert (out["checked"], out["notified"]) == (1, 0)
     assert sent == []
     rows = _logs("live_bob")
     assert rows[0][2] is True and rows[1][3] == "dedup skip — same room"
+
+
+def test_title_change_releases_one_notification_in_same_room(db, monkeypatch):
+    from app.infrastructure.checkers.tiktok import LiveInfo
+    handle = "title_change"
+    _add_sub(handle)
+    for title in ("other", None):
+        out, sent = _run_poll(monkeypatch, {handle: LiveInfo(True, "room88", handle, live_title=title)})
+        assert out["notified"] == 0 and sent == []
+    out, sent = _run_poll(monkeypatch, {handle: LiveInfo(True, "room88", handle, live_title="PLAYTOPIA now")})
+    assert out["notified"] == 1 and len(sent) == 1
+    out, sent = _run_poll(monkeypatch, {handle: LiveInfo(True, "room88", handle, live_title="PLAYTOPIA now")})
+    assert out["notified"] == 0 and sent == []
 
 
 def test_not_found_tracked_end_to_end(db, monkeypatch):
@@ -151,7 +164,7 @@ def test_maintenance_preserves_long_running_stream(db, monkeypatch):
 
     handle = "marathon"
     _add_sub(handle)
-    status = {handle: LiveInfo(True, "marathon-room", handle)}
+    status = {handle: LiveInfo(True, "marathon-room", handle, live_title="Playtopia")}
     _, sent = _run_poll(monkeypatch, status)
     assert len(sent) == 1
 
@@ -179,7 +192,7 @@ def test_manual_offline_closes_session_and_forgets_only_its_platform(db, monkeyp
 
     handle = "manual_reset"
     _add_sub(handle)
-    _run_poll(monkeypatch, {handle: LiveInfo(True, "room8", handle)})
+    _run_poll(monkeypatch, {handle: LiveInfo(True, "room8", handle, live_title="Playtopia")})
     poller._last_room_cache["yt:" + handle] = "different-room"
 
     async def reset():
@@ -203,7 +216,7 @@ def test_missing_room_id_does_not_repeat_notification(db, monkeypatch):
     _add_sub(handle)
     counts = []
     for room in ("live-" + handle, "real-1", "live-" + handle, "real-1", "real-2"):
-        _, sent = _run_poll(monkeypatch, {handle: LiveInfo(True, room, handle)})
+        _, sent = _run_poll(monkeypatch, {handle: LiveInfo(True, room, handle, live_title="Playtopia")})
         counts.append(len(sent))
     assert counts == [1, 0, 0, 0, 1]
 
@@ -216,7 +229,7 @@ def test_offline_sweep_closes_previous_live_session(db, monkeypatch):
 
     handle = "stream_ended"
     _add_sub(handle)
-    _run_poll(monkeypatch, {handle: LiveInfo(True, "room-to-close", handle)})
+    _run_poll(monkeypatch, {handle: LiveInfo(True, "room-to-close", handle, live_title="Playtopia")})
     _run_poll(monkeypatch, {})
 
     async def check_history():
