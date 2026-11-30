@@ -126,6 +126,73 @@ def test_observation_and_parallel_claim(pilot):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("problem", ["paused", "missing_webhook"])
+def test_fresh_upload_waits_for_delivery_configuration(pilot, monkeypatch, problem):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
+    sends = []
+    def serve(req):
+        if req.method == "POST":
+            sends.append(req)
+            return httpx.Response(204)
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile([OLD] if clock[0] == 1000 else [NEW, OLD]))
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", video(NEW, 1050))
+
+    async def run():
+        async with pilot.begin() as db:
+            db.add(u.GlobalSettings(id=1, notifications_enabled=problem != "paused"))
+        if problem == "missing_webhook":
+            monkeypatch.setattr(u.settings, "TIKTOK_UPLOAD_WEBHOOK_URL", "")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as c:
+            await u.check(c, 1, HANDLE, "deliver", Counter())
+            clock[0] = 1100
+            counts = Counter()
+            await u.check(c, 1, HANDLE, "deliver", counts)
+            assert counts["delivery_deferred"] == 1 and not sends
+            async with pilot() as db:
+                assert await db.get(u.UploadNotice, NEW) is None
+            if problem == "paused":
+                async with pilot.begin() as db:
+                    (await db.get(u.GlobalSettings, 1)).notifications_enabled = True
+            else:
+                monkeypatch.setattr(u.settings, "TIKTOK_UPLOAD_WEBHOOK_URL", HOOK)
+            clock[0] = 1150
+            await u.check(c, 1, HANDLE, "deliver", Counter())
+            clock[0] = 1200
+            await u.check(c, 1, HANDLE, "deliver", Counter())
+        assert len(sends) == 1
+        async with pilot() as db:
+            assert (await db.get(u.UploadNotice, NEW)).status == "sent"
+    asyncio.run(run())
+
+
+def test_deferred_upload_expires_without_sending_old_video(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(u.settings, "TIKTOK_UPLOAD_WEBHOOK_URL", "")
+    sends = []
+    def serve(req):
+        if req.method == "POST":
+            sends.append(req)
+            return httpx.Response(204)
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile([OLD] if clock[0] == 1000 else [NEW, OLD]))
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", video(NEW, 1050))
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as c:
+            for now in (1000, 1100, 1500, 1901):
+                clock[0] = now
+                await u.check(c, 1, HANDLE, "deliver", Counter())
+            monkeypatch.setattr(u.settings, "TIKTOK_UPLOAD_WEBHOOK_URL", HOOK)
+            clock[0] = 1950
+            await u.check(c, 1, HANDLE, "deliver", Counter())
+        assert not sends
+        async with pilot() as db:
+            assert await db.get(u.UploadNotice, NEW) is None
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("kind", ["date", "rate", "ambiguous"])
 def test_candidate_retries_only_when_safe(pilot, monkeypatch, upload_payload, kind):
     clock = [1000]
