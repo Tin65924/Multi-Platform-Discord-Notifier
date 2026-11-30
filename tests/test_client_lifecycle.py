@@ -106,6 +106,37 @@ def test_title_requires_current_matching_live_room(clients, room_payload, expect
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("identity,room,status,title,expected", [
+    ("live", "456", 2, "PLAYTOPIA", "PLAYTOPIA"),
+    ("other", "456", 2, "PLAYTOPIA", None),
+    ("live", "999", 2, "PLAYTOPIA", None),
+    ("live", "456", 4, "PLAYTOPIA", None),
+    ("live", "456", 2, "", None),
+])
+def test_title_fallback_rechecks_identity_and_live_room(clients, identity, room, status, title, expected):
+    calls = 0
+    def handler(request):
+        nonlocal calls
+        if request.url.path.endswith("/room/info_by_user/"):
+            return httpx.Response(200, json={"data": {}})
+        calls += 1
+        if calls <= 2:
+            return response(request, live=True, room="456")
+        return httpx.Response(200, json={"message": "", "data": {
+            "user": {"uniqueId": identity, "roomId": room},
+            "liveRoom": {"status": status, "title": title}}})
+    clients(handler)
+    async def run():
+        checker = tt.TikTokChecker(pool_size=1)
+        try:
+            result = await checker.is_live("live")
+            assert result.is_live and result.room_id == "456"
+            assert result.live_title == expected
+        finally:
+            await checker.aclose()
+    asyncio.run(run())
+
+
 def test_creator_churn_has_constant_clients_and_bounded_retained_heap(clients):
     created = clients(response)
 

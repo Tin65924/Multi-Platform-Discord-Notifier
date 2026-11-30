@@ -17,6 +17,7 @@ from typing import Optional
 
 import httpx
 from TikTokLive.client.web.web_client import TikTokWebClient
+from TikTokLive.client.web.routes.fetch_room_id_api import FetchRoomIdAPIRoute
 from TikTokLive.client.errors import UserNotFoundError  # type: ignore
 
 logger = logging.getLogger(__name__)
@@ -264,6 +265,20 @@ class TikTokChecker:
                     title = value.strip()
             except Exception as e:
                 logger.info("tiktok live title unavailable user=%s err=%s", clean, type(e).__name__)
+            if title is None:
+                try:
+                    data = await asyncio.wait_for(FetchRoomIdAPIRoute.fetch_user_room_data(client, clean), timeout=10)
+                    payload = data.get("data") or {}
+                    user, live_room = payload.get("user") or {}, payload.get("liveRoom") or {}
+                    identity = str(user.get("uniqueId") or "").lower()
+                    room_identity = str(user.get("roomId") or "")
+                    if (identity == clean and room_identity.isdecimal() and live_room.get("status") == 2
+                            and (room_id == f"live-{clean}" or room_identity == room_id)):
+                        value = live_room.get("title")
+                        if isinstance(value, str) and value.strip():
+                            title = value.strip()
+                except Exception as e:
+                    logger.info("tiktok title fallback unavailable user=%s err=%s", clean, type(e).__name__)
             return LiveInfo(is_live=True, room_id=room_id, username=clean, live_title=title)
         except Exception as e:
             logger.warning(f"tiktok error user={clean} err={type(e).__name__}")
