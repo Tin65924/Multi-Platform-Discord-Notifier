@@ -220,6 +220,36 @@ def test_offline_flips_card_and_logs():
     assert ("mark_offline", 1) in repo.calls
 
 
+def test_poll_pacing_counts_network_and_processing_time(monkeypatch):
+    import app.application.sweep as sweep
+
+    elapsed = [0.0]
+    delays = []
+
+    class TimedChecker(FakeChecker):
+        async def check(self, handle):
+            elapsed[0] += {"a": 0.25, "b": 1.25, "c": 0.5}[handle]
+            return await super().check(handle)
+
+    async def sleep(delay):
+        delays.append(delay)
+        elapsed[0] += delay
+
+    monkeypatch.setattr(sweep.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(sweep.asyncio, "sleep", sleep)
+    repo = FakeRepo([_card(1, "a"), _card(2, "b"), _card(3, "c")])
+    sink = FakeSink()
+    result = asyncio.run(run_platform_sweep(
+        checker=TimedChecker({}), repo=repo, sessions=FakeSessions(), sink=sink,
+        notifier=FakeNotifier(), profiles=None,
+        build_payload=lambda card, target: {}, target=WebhookTarget(url="http://wh"),
+        notify_on=True, room_cache={}, clock=FrozenClock(),
+        config=SweepConfig(per_check_sleep=1.0)))
+    assert result["checked"] == 3
+    assert delays == [0.75, 0.5]
+    assert elapsed[0] == 3.25
+
+
 def test_fresh_live_notifies_and_caches():
     repo = FakeRepo([_card(1, "a")])
     cache = {}
