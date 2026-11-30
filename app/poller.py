@@ -155,6 +155,8 @@ async def poll_kick():
 
 
 _maint_attempts: dict[int, float] = {}  # sub_id -> last migrate-attempt epoch
+_last_log_prune: float | None = None
+_LOG_PRUNE_INTERVAL = 300.0
 
 
 async def _try_migrate(session, sub, prof, now) -> bool:
@@ -225,17 +227,23 @@ async def _maintenance_renames(session, now):
 
 async def maintenance():
     """Bounded background upkeep, once per cycle. Never raises."""
+    global _last_log_prune
     try:
         now = datetime.now(timezone.utc)
         async with async_session() as session:
             await _maintenance_renames(session, now)
-            # Retention: sweep_logs 2-day auto-delete (also pruned on boot in database.init_db)
-            try:
-                cut2 = now - timedelta(days=2)
-                await session.execute(text("DELETE FROM sweep_logs WHERE created_at < :cut"), {"cut": cut2})
-                await session.commit()
-            except Exception as e:
-                logger.debug(f"sweep prune skipped err={type(e).__name__}")
+            # Retention also runs on boot. Avoid a DELETE and commit on every
+            # poll cycle; a failed prune remains eligible for the next cycle.
+            tick = time.monotonic()
+            if _last_log_prune is None or tick - _last_log_prune >= _LOG_PRUNE_INTERVAL:
+                try:
+                    cut2 = now - timedelta(days=2)
+                    await session.execute(text("DELETE FROM sweep_logs WHERE created_at < :cut"), {"cut": cut2})
+                    await session.commit()
+                    _last_log_prune = tick
+                except Exception as e:
+                    await session.rollback()
+                    logger.debug(f"sweep prune skipped err={type(e).__name__}")
             if len(_maint_attempts) > 500:
                 _maint_attempts.clear()
     except Exception as e:

@@ -140,7 +140,7 @@ class SweepLog(Base):
     One row per creator per sweep: what was checked, what happened, was it
     notified. Created by create_all — no manual migration needed.
     Auto-deleted after 2 days (+ 90k-row safety cap); pruned on boot and
-    every sweep (see database.init_db + poller.maintenance).
+    periodically during polling (see database.init_db + poller.maintenance).
     """
 
     __tablename__ = "sweep_logs"
