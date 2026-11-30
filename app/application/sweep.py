@@ -30,7 +30,7 @@ class SweepConfig:
     cache_prefix: str = "tt:"          # room-dedup key prefix ("tt:"/"yt:"/"kk:")
     cooldown_seconds: int = 900        # notify-once window per room
     stuck_live_hours: float = 3.0      # stuck-LIVE heal threshold
-    per_check_sleep: float = 1.0       # politeness gap between creators
+    per_check_sleep: float = 1.0       # minimum interval between check starts
 
 
 class UtcClock:
@@ -82,6 +82,13 @@ async def run_platform_sweep(
     pending: list[SweepRecord] = []
     fallback_of = lambda u: f"{checker.fallback_room_prefix}{u}"  # noqa: E731
 
+    async def pace(started: float) -> None:
+        # Maintain a minimum gap between check starts while overlapping the
+        # former idle time with network and database work. No extra requests.
+        delay = cfg.per_check_sleep - (time.monotonic() - started)
+        if delay > 0:
+            await asyncio.sleep(delay)
+
     for username in usernames:
         checked += 1
         # Stuck-heal: card LIVE for >stuck threshold -> fresh client next check.
@@ -103,7 +110,8 @@ async def run_platform_sweep(
 
         card = await repo.check_in(by_handle[username].id, now)
         if card is None:
-            continue  # removed mid-sweep (legacy counts it checked, no sleep)
+            await pace(t0)
+            continue  # removed mid-sweep
 
         if result.outcome == CheckOutcome.NOT_FOUND:
             await repo.mark_not_found(card.id, now)
@@ -111,7 +119,7 @@ async def run_platform_sweep(
             pending.append(SweepRecord(cfg.platform, username, card.id, False,
                                        "not_found", False, result.room_id,
                                        "not_found — tracking rename", duration_ms, now))
-            await asyncio.sleep(cfg.per_check_sleep)
+            await pace(t0)
             continue
 
         if card.first_not_found_at is not None and result.outcome in (CheckOutcome.LIVE, CheckOutcome.OFFLINE):
@@ -122,7 +130,7 @@ async def run_platform_sweep(
                                        result.reason or "check_failed", False,
                                        result.room_id, f"inconclusive:{result.reason or 'check_failed'}",
                                        duration_ms, now))
-            await asyncio.sleep(cfg.per_check_sleep)
+            await pace(t0)
             continue
 
         if result.outcome == CheckOutcome.LIVE:
@@ -138,7 +146,7 @@ async def run_platform_sweep(
                 await repo.mark_seen_live(card.id, cfg.platform, username, room_id, now)
                 pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
                                            False, room_id, verdict.detail, duration_ms, now))
-                await asyncio.sleep(cfg.per_check_sleep)
+                await pace(t0)
                 continue
 
             # Fresh live: avatar refresh, embed, session-notified guard, send.
@@ -156,7 +164,7 @@ async def run_platform_sweep(
                 pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
                                            False, room_id, "already notified this room",
                                            duration_ms, now))
-                await asyncio.sleep(cfg.per_check_sleep)
+                await pace(t0)
                 continue
             ok = False
             if notify_on:
@@ -185,7 +193,7 @@ async def run_platform_sweep(
                                        result.reason, False, result.room_id,
                                        detail, duration_ms, now))
 
-        await asyncio.sleep(cfg.per_check_sleep)
+        await pace(t0)
 
     await sink.flush(pending)
     return {"checked": checked, "notified": notified, "order": order}
