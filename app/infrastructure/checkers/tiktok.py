@@ -312,4 +312,26 @@ class TikTokLivePort:
 class TikTokProfilePort:
     """domain ProfileLookup over the shared profile-page fetch."""
     async def fetch(self, handle: str) -> dict | None:
-        return await fetch_tiktok_profile(handle)
+        profile = await fetch_tiktok_profile(handle)
+        clean = handle.strip().lstrip("@").lower()
+        if profile and profile.get("unique_id") == clean and profile.get("avatar_url"):
+            return profile
+        # Only use the user-room response for the avatar, not rename tracking:
+        # it must explicitly identify the requested handle.
+        client = None
+        try:
+            client = TikTokWebClient(httpx_kwargs={"timeout": 10})
+            data = await asyncio.wait_for(FetchRoomIdAPIRoute.fetch_user_room_data(client, clean), timeout=12)
+            user = (data.get("data") or {}).get("user") or {}
+            if str(user.get("uniqueId") or "").strip().lower() != clean:
+                return None
+            for key in ("avatarLarger", "avatarMedium", "avatarThumb"):
+                avatar = user.get(key)
+                if isinstance(avatar, str) and avatar.startswith("https://"):
+                    return {"unique_id": clean, "user_id": None, "avatar_url": avatar}
+        except Exception as e:
+            logger.info("tiktok avatar fallback unavailable user=%s err=%s", clean, type(e).__name__)
+        finally:
+            if client is not None:
+                await client.close()
+        return None
