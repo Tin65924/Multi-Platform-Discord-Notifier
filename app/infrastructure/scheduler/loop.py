@@ -6,6 +6,7 @@ sweep machinery from poller (one direction only: loop -> poller -> repos).
 import asyncio
 import logging
 import random
+import time
 from datetime import datetime, timezone, timedelta
 
 from ...config import get_settings
@@ -81,14 +82,19 @@ async def poll_loop():
                     _last_room_cache.clear()
                 state.sweep_in_progress = True
                 state.last_sweep_at = datetime.now(timezone.utc)
+                started = time.monotonic()
                 result, yt, kk = await poll_cycle()
+                checks_done = time.monotonic()
                 await maintenance()  # rename attempts + avatar refreshes (bounded, best-effort)
+                maintenance_done = time.monotonic()
                 peak = rss_mb()
                 cur = rss_current_mb()
                 logger.info(
                     f"poll sweep checked={result['checked']}+{yt['checked']}+{kk['checked']} "
                     f"notified={result['notified']}+{yt['notified']}+{kk['notified']} "
-                    f"rss={peak}MB cur={cur}MB"
+                    f"rss={peak}MB cur={cur}MB "
+                    f"checks_ms={round((checks_done - started) * 1000)} "
+                    f"maintenance_ms={round((maintenance_done - checks_done) * 1000)}"
                 )
                 if should_recycle(peak, cur):
                     logger.warning(f"memory ceiling hit (peak {peak}MB cur {cur}MB) — recycling process")
