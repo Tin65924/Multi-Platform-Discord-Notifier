@@ -167,9 +167,12 @@ async def run_platform_sweep(
                     if prof and prof.get("avatar_url"):
                         await repo.update_avatar(card.id, prof["avatar_url"], now)
                         card = replace(card, avatar_url=prof["avatar_url"])
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("live avatar update user=%s result=error error_type=%s", username, type(e).__name__)
             payload = build_payload(card, target)
+            embeds = payload.get("embeds") or []
+            image_present = bool(embeds and (embeds[0].get("image") or {}).get("url"))
+            logger.info("live notification image user=%s platform=%s image_present=%s", username, cfg.platform, image_present)
             sess = await sessions.ensure_open(card.id, cfg.platform, username, room_id, now)
             if sess.notified:
                 await repo.mark_seen_live(card.id, cfg.platform, username, room_id, now)

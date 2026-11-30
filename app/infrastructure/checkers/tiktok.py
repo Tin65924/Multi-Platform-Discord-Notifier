@@ -315,7 +315,11 @@ class TikTokProfilePort:
         profile = await fetch_tiktok_profile(handle)
         clean = handle.strip().lstrip("@").lower()
         if profile and profile.get("unique_id") == clean and profile.get("avatar_url"):
+            logger.info("tiktok avatar user=%s source=profile result=available", clean)
             return profile
+        reason = ("profile_unavailable" if not profile else
+                  "identity_mismatch" if profile.get("unique_id") != clean else "avatar_missing")
+        logger.info("tiktok avatar user=%s source=profile result=%s", clean, reason)
         # Only use the user-room response for the avatar, not rename tracking:
         # it must explicitly identify the requested handle.
         client = None
@@ -324,13 +328,16 @@ class TikTokProfilePort:
             data = await asyncio.wait_for(FetchRoomIdAPIRoute.fetch_user_room_data(client, clean), timeout=12)
             user = (data.get("data") or {}).get("user") or {}
             if str(user.get("uniqueId") or "").strip().lower() != clean:
+                logger.info("tiktok avatar user=%s source=user_room result=identity_unverified", clean)
                 return None
             for key in ("avatarLarger", "avatarMedium", "avatarThumb"):
                 avatar = user.get(key)
                 if isinstance(avatar, str) and avatar.startswith("https://"):
+                    logger.info("tiktok avatar user=%s source=user_room result=available", clean)
                     return {"unique_id": clean, "user_id": None, "avatar_url": avatar}
+            logger.info("tiktok avatar user=%s source=user_room result=avatar_missing", clean)
         except Exception as e:
-            logger.info("tiktok avatar fallback unavailable user=%s err=%s", clean, type(e).__name__)
+            logger.info("tiktok avatar user=%s source=user_room result=error error_type=%s", clean, type(e).__name__)
         finally:
             if client is not None:
                 await client.close()
