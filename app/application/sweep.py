@@ -31,6 +31,7 @@ class SweepConfig:
     cooldown_seconds: int = 900        # notify-once window per room
     stuck_live_hours: float = 3.0      # stuck-LIVE heal threshold
     per_check_sleep: float = 1.0       # minimum interval between check starts
+    title_mode: str = "off"            # off / observe / enforce
 
 
 class UtcClock:
@@ -135,6 +136,17 @@ async def run_platform_sweep(
 
         if result.outcome == CheckOutcome.LIVE:
             room_id = result.room_id or fallback_of(username)
+            if cfg.platform == "tiktok" and cfg.title_mode != "off":
+                title = result.live_title
+                title_state = ("unverified" if not isinstance(title, str) or not title.strip()
+                               else "match" if "playtopia" in title.casefold() else "no_match")
+                logger.info("tiktok title gate user=%s result=%s mode=%s", username, title_state, cfg.title_mode)
+                if cfg.title_mode == "enforce" and title_state != "match":
+                    await repo.mark_seen_live(card.id, cfg.platform, username, room_id, now)
+                    pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
+                                               False, room_id, f"title_{title_state}", duration_ms, now))
+                    await pace(t0)
+                    continue
             verdict = decide_live(
                 room_id=room_id, fallback_room=fallback_of(username),
                 cached_room=room_cache.get(cfg.cache_prefix + username),

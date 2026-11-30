@@ -23,10 +23,11 @@ class CheckResult:
     username: str = ""
     room_id: str | None = None
     reason: str | None = None
+    live_title: str | None = None
 
 
 def from_legacy(is_live: bool, error: str | None, username: str = "",
-                room_id: str | None = None) -> CheckResult:
+                room_id: str | None = None, live_title: str | None = None) -> CheckResult:
     """Bridge from the legacy (is_live, error-string) shape to CheckResult.
 
     Used at checker boundaries during the migration (Phase 2 wires it in).
@@ -41,5 +42,5 @@ def from_legacy(is_live: bool, error: str | None, username: str = "",
     if error:
         return CheckResult(CheckOutcome.INCONCLUSIVE, username, room_id, error)
     if is_live:
-        return CheckResult(CheckOutcome.LIVE, username, room_id, None)
+        return CheckResult(CheckOutcome.LIVE, username, room_id, None, live_title)
     return CheckResult(CheckOutcome.OFFLINE, username, room_id, None)

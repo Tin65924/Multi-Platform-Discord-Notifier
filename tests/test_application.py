@@ -220,6 +220,44 @@ def test_offline_flips_card_and_logs():
     assert ("mark_offline", 1) in repo.calls
 
 
+def test_title_gate_rechecks_and_notifies_once_after_title_change():
+    async def run():
+        repo = FakeRepo([_card(1, "creator")])
+        checker = FakeChecker({"creator": CheckResult(CheckOutcome.LIVE, "creator", "room1", live_title="another game")})
+        notifier, sink, cache = FakeNotifier(), FakeSink(), {}
+        async def sweep():
+            return await run_platform_sweep(
+                checker=checker, repo=repo, sessions=FakeSessions(), sink=sink,
+                notifier=notifier, profiles=None,
+                build_payload=lambda card, target: {"content": card.handle},
+                target=WebhookTarget(url="http://wh"), notify_on=True, room_cache=cache,
+                clock=FrozenClock(), config=SweepConfig(per_check_sleep=0, title_mode="enforce"))
+        await sweep()
+        assert sink.rows[0].detail == "title_no_match"
+        assert repo.by_id[1].is_live and notifier.sent == []
+        checker.results["creator"] = CheckResult(CheckOutcome.LIVE, "creator", "room1", live_title=None)
+        await sweep()
+        assert sink.rows[0].detail == "title_unverified" and notifier.sent == []
+        checker.results["creator"] = CheckResult(CheckOutcome.LIVE, "creator", "room1", live_title="Playing PLAYTOPIA tonight")
+        await sweep()
+        await sweep()
+        assert len(notifier.sent) == 1
+    asyncio.run(run())
+
+
+def test_title_observe_does_not_suppress_live_alert():
+    async def run():
+        notifier = FakeNotifier()
+        out = await run_platform_sweep(
+            checker=FakeChecker({"a": CheckResult(CheckOutcome.LIVE, "a", "r", live_title="other")}),
+            repo=FakeRepo([_card(1, "a")]), sessions=FakeSessions(), sink=FakeSink(),
+            notifier=notifier, profiles=None, build_payload=lambda card, target: {},
+            target=WebhookTarget(url="http://wh"), notify_on=True, room_cache={},
+            clock=FrozenClock(), config=SweepConfig(per_check_sleep=0, title_mode="observe"))
+        assert out["notified"] == 1
+    asyncio.run(run())
+
+
 def test_poll_pacing_counts_network_and_processing_time(monkeypatch):
     import app.application.sweep as sweep
 

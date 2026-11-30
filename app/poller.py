@@ -95,7 +95,8 @@ async def _run_sweep(platform: str, cache_prefix: str, checker, profiles,
                              image_url=cfg[4], color=cfg[5]),
         notify_on=notify_on, room_cache=_last_room_cache,
         config=SweepConfig(platform=platform, cache_prefix=cache_prefix,
-                           per_check_sleep=settings.PER_CHECK_SLEEP_SECONDS))
+                           per_check_sleep=settings.PER_CHECK_SLEEP_SECONDS,
+                           title_mode=settings.TIKTOK_LIVE_TITLE_MODE if platform == "tiktok" else "off"))
     if platform == "tiktok":
         # Expose order for schedule ETA (next sweep = _next_sweep_at + index*PER_CHECK_SLEEP)
         sched_state.set_last_sweep_order(out["order"])
