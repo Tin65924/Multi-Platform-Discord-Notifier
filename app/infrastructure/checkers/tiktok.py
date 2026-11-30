@@ -37,6 +37,7 @@ class LiveInfo:
     room_id: Optional[str] = None
     username: str = ""
     error: Optional[str] = None  # "not_found" when the handle looks renamed/deleted
+    live_title: Optional[str] = None
 
 
 _PROFILE_RE = re.compile(
@@ -252,7 +253,18 @@ class TikTokChecker:
                     room_id = str(rid)
             except Exception as e:
                 logger.debug(f"room_id failed user={clean} err={type(e).__name__}")
-            return LiveInfo(is_live=True, room_id=room_id, username=clean)
+            title = None
+            try:
+                room = await asyncio.wait_for(client.fetch_room_info(unique_id=clean), timeout=10)
+                room_identity = str(room.get("id_str") or room.get("id") or "") if isinstance(room, dict) else ""
+                valid_room = (room_identity.isdecimal() and room.get("status") == 2
+                              and (room_id == f"live-{clean}" or room_id == room_identity))
+                value = room.get("title") if valid_room else None
+                if isinstance(value, str) and value.strip():
+                    title = value.strip()
+            except Exception as e:
+                logger.info("tiktok live title unavailable user=%s err=%s", clean, type(e).__name__)
+            return LiveInfo(is_live=True, room_id=room_id, username=clean, live_title=title)
         except Exception as e:
             logger.warning(f"tiktok error user={clean} err={type(e).__name__}")
             return LiveInfo(is_live=False, username=clean, error="check_failed")
@@ -276,7 +288,7 @@ class TikTokLivePort:
         from ...domain.result import from_legacy
         info = await checker.is_live(handle)
         return from_legacy(info.is_live, getattr(info, "error", None),
-                           handle, getattr(info, "room_id", None))
+                           handle, getattr(info, "room_id", None), getattr(info, "live_title", None))
 
     def drop(self, handle: str) -> None:
         checker.drop(handle)

@@ -83,6 +83,29 @@ def test_actual_library_routes_preserve_status_and_room_identity(clients, caplog
     assert "temporary challenge" not in caplog.text
 
 
+@pytest.mark.parametrize("room_payload, expected", [
+    ({"id_str": "456", "status": 2, "title": "Playtopia", "extra": 1}, "Playtopia"),
+    ({"id_str": "999", "status": 2, "title": "Playtopia", "extra": 1}, None),
+    ({"id_str": "456", "status": 4, "title": "Playtopia", "extra": 1}, None),
+    ({"id_str": "456", "status": 2, "title": " ", "extra": 1}, None),
+])
+def test_title_requires_current_matching_live_room(clients, room_payload, expected):
+    def handler(request):
+        if request.url.path.endswith("/room/info_by_user/"):
+            return httpx.Response(200, json={"data": room_payload})
+        return response(request, live=True, room="456")
+    clients(handler)
+    async def run():
+        checker = tt.TikTokChecker(pool_size=1)
+        try:
+            result = await checker.is_live("live")
+            assert result.is_live and result.room_id == "456"
+            assert result.live_title == expected
+        finally:
+            await checker.aclose()
+    asyncio.run(run())
+
+
 def test_creator_churn_has_constant_clients_and_bounded_retained_heap(clients):
     created = clients(response)
 
