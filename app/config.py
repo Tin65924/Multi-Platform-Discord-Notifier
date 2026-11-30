@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     # Logged-in calls are flagged far less and can read age-restricted lives.
     # Treat like a password: .env only, never commit, never share.
     TIKTOK_UPLOAD_MODE: Literal["off", "observe", "deliver"] = "deliver"
-    TIKTOK_LIVE_TITLE_MODE: Literal["off", "observe", "enforce"] = "enforce"
+    TIKTOK_LIVE_TITLE_MODE: Literal["off", "observe", "enforce"] = "observe"
     TIKTOK_UPLOAD_WEBHOOK_URL: str = ""
     TIKTOK_SESSION_ID: str = ""
     # Automatic cookie minting via headless browser (hourly). Needs Playwright

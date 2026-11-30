@@ -13,7 +13,7 @@ moves them to infrastructure/.
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from ..domain.entities import Creator, SweepRecord, WebhookTarget
@@ -166,6 +166,7 @@ async def run_platform_sweep(
                     prof = await profiles.fetch(username)
                     if prof and prof.get("avatar_url"):
                         await repo.update_avatar(card.id, prof["avatar_url"], now)
+                        card = replace(card, avatar_url=prof["avatar_url"])
                 except Exception:
                     pass
             payload = build_payload(card, target)

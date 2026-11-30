@@ -13,10 +13,12 @@ UTC = timezone.utc
 
 
 @pytest.fixture()
-def db():
+def db(monkeypatch):
     from app.infrastructure.persistence.database import async_session, init_db
     from app.infrastructure.persistence.models import GlobalSettings, Subscription, SweepLog
     from sqlalchemy import delete, select
+    import app.poller as poller
+    monkeypatch.setattr(poller.settings, "TIKTOK_LIVE_TITLE_MODE", "enforce")
 
     async def _setup():
         await init_db()
@@ -142,6 +144,40 @@ def test_title_change_releases_one_notification_in_same_room(db, monkeypatch):
     assert out["notified"] == 1 and len(sent) == 1
     out, sent = _run_poll(monkeypatch, {handle: LiveInfo(True, "room88", handle, live_title="PLAYTOPIA now")})
     assert out["notified"] == 0 and sent == []
+
+
+def test_title_gate_recovery_survives_restart_and_room_change(db, monkeypatch):
+    import app.poller as poller
+    from app.infrastructure.checkers.tiktok import LiveInfo
+
+    handle = "title_restart"
+    _add_sub(handle)
+    def poll(room, title):
+        return _run_poll(monkeypatch, {handle: LiveInfo(True, room, handle, live_title=title)})
+
+    for title in (None, "  ", "another game"):
+        assert poll("room1", title)[1] == []
+    poller._last_room_cache.clear()  # Simulate a process restart.
+    assert len(poll("room1", "Playing pLaYtOpIa today")[1]) == 1
+    poller._last_room_cache.clear()
+    assert poll("room1", "PLAYTOPIA")[1] == []
+    assert poll("room1", "another game")[1] == []
+    assert poll("room1", "playtopia again")[1] == []
+    assert poll("room2", None)[1] == []
+    assert len(poll("room2", "playtopia")[1]) == 1
+
+
+def test_title_gate_retries_failed_webhook_in_same_room(db, monkeypatch):
+    from app.infrastructure.checkers.tiktok import LiveInfo
+
+    handle = "title_send_retry"
+    _add_sub(handle)
+    live = {handle: LiveInfo(True, "room1", handle, live_title="playtopia")}
+    out, attempts = _run_poll(monkeypatch, live, notified_ok=False)
+    assert out["notified"] == 0 and len(attempts) == 1
+    out, attempts = _run_poll(monkeypatch, live)
+    assert out["notified"] == 1 and len(attempts) == 1
+    assert _run_poll(monkeypatch, live)[1] == []
 
 
 def test_not_found_tracked_end_to_end(db, monkeypatch):
