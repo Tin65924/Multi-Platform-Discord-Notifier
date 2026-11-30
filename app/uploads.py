@@ -158,6 +158,10 @@ async def notice(client, sub_id, handle, vid, published, mode):
         if not sub or not sub.enabled or not sub.track_uploads or sub.platform != "tiktok" or sub.tiktok_username != handle:
             return "removed"
         url = destination(await db.get(GlobalSettings, 1)) if mode == "deliver" else None
+        # A paused or unavailable destination is known not to have received a
+        # request. Keep the candidate pending for the existing freshness window.
+        if mode == "deliver" and not url:
+            return "deferred"
         status = "claimed" if url else ("observed" if mode == "observe" else "suppressed")
         row = UploadNotice(video_id=vid, handle=handle, status=status)
         db.add(row)
@@ -284,8 +288,8 @@ async def check(client, sub_id, handle, mode, counts):
             continue
         if since < published <= now:
             outcome = await notice(client, sub_id, handle, vid, published, mode)
-            if outcome.startswith("retry:") or outcome in ("rate_limited", "in_flight"):
-                counts["rate_limited"] += 1
+            if outcome.startswith("retry:") or outcome in ("rate_limited", "in_flight", "deferred"):
+                counts["delivery_deferred" if outcome == "deferred" else "rate_limited"] += 1
                 continue
             counts[outcome] += 1
         elif published > now and published <= now + PERIOD:
