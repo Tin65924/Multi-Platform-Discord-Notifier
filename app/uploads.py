@@ -278,8 +278,9 @@ async def check(client, sub_id, handle, mode, counts):
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
             published = publication(state, handle, owner, vid)
-        except PAGE_ERRORS:
+        except PAGE_ERRORS as exc:
             counts["date_unverified"] += 1
+            log.info("upload date unverified sub=%d video=%s error=%s", sub_id, vid, type(exc).__name__)
             continue
         if since < published <= now:
             outcome = await notice(client, sub_id, handle, vid, published, mode)
@@ -292,6 +293,8 @@ async def check(client, sub_id, handle, mode, counts):
             continue
         else:
             counts["outside_window"] += 1
+            log.info("upload outside window sub=%d video=%s published=%d previous_check=%d observed=%d",
+                     sub_id, vid, published, since, now)
         await discard_pending(sub_id, handle, owner, mode, vid, since)
 
 
