@@ -101,6 +101,37 @@ async def close_profile_client():
         _profile_client = None
 
 
+async def _confirmed_profile_live(web, clean: str) -> str | None:
+    """Require a matching public profile and an independently alive room.
+
+    A missing room, stale profile, blocked page or failed alive check is
+    inconclusive. It never establishes that a creator is offline.
+    """
+    try:
+        async with asyncio.timeout(12):
+            async with _profile_http().stream("GET", f"https://www.tiktok.com/@{clean}") as response:
+                response.raise_for_status()
+                data = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=32768):
+                    if len(data) + len(chunk) > 2 * 1024 * 1024:
+                        return None
+                    data.extend(chunk)
+        match = _PROFILE_RE.search(data.decode("utf-8", errors="replace"))
+        if not match:
+            return None
+        user = json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+        if not isinstance(user.get("uniqueId"), str) or user["uniqueId"].lower() != clean:
+            return None
+        room = str(user.get("roomId") or "")
+        if not room.isascii() or not room.isdecimal() or len(room) > 20 or int(room) <= 0:
+            return None
+        alive = await asyncio.wait_for(web.fetch_is_live(room_id=int(room)), timeout=10)
+        return room if alive is True else None
+    except Exception as exc:
+        logger.info("tiktok profile live fallback unavailable user=%s err=%s", clean, type(exc).__name__)
+        return None
+
+
 async def _apply_auth(web):
     """Attach best-available cookies. Returns mode string for logging."""
     global _session_logged
@@ -250,6 +281,10 @@ class TikTokChecker:
                     "html" if body[:32].lower().startswith(("<!doctype", "<html")) else "other"
                 )
                 logger.info("tiktok check failed user=%s err=invalid_json body_kind=%s", clean, kind)
+                room = await _confirmed_profile_live(client, clean)
+                if room is not None:
+                    logger.info("tiktok live recovered user=%s source=profile_alive", clean)
+                    return LiveInfo(is_live=True, username=clean, room_id=room)
                 return LiveInfo(is_live=False, username=clean, error="check_failed")
             except Exception as e:
                 logger.info(f"tiktok check failed user={clean} err={type(e).__name__}")
