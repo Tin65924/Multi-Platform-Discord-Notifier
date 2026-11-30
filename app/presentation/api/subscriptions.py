@@ -12,6 +12,7 @@ from ...infrastructure.persistence.models import Subscription, GlobalSettings, L
 from ...infrastructure.persistence.repos import _close_open_sessions
 from ...poller import forget_room
 from ... import uploads
+from ...domain.live_title import title_eligibility
 from ...schemas import (
     SubscriptionCreate, HandleUpdate, SubscriptionStyleIn, normalize_handle,
 )
@@ -362,6 +363,10 @@ async def force_notify(sub_id: int, session: AsyncSession = Depends(get_session)
     sub = await session.get(Subscription, sub_id)
     if not sub:
         raise HTTPException(404, "Not found")
+    if (sub.platform or "tiktok").lower() == "tiktok" and settings.TIKTOK_LIVE_TITLE_MODE == "enforce":
+        info = await checker.is_live(sub.tiktok_username)
+        if not info.is_live or title_eligibility(info.live_title) != "match":
+            raise HTTPException(409, "TikTok LIVE and a title containing Playtopia could not be confirmed. Nothing was sent.")
     gs = await session.get(GlobalSettings, 1)
     webhook_url, ping, msg, everyone, image, color = _webhook_cfg(gs)
     if not live_destination_ready(webhook_url):

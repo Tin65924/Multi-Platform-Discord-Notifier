@@ -61,3 +61,26 @@ def test_api_surface_unchanged():
 def test_app_imports_with_split_routers():
     import app.main as main
     assert len(main.app.routes) > len(EXPECTED)
+
+
+def test_force_notification_respects_tiktok_title_gate(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import pytest
+    from fastapi import HTTPException
+    from app.presentation.api import subscriptions as routes
+
+    async def run():
+        sub = SimpleNamespace(platform="tiktok", tiktok_username="creator")
+        session = SimpleNamespace(get=AsyncMock(return_value=sub))
+        send = AsyncMock()
+        monkeypatch.setattr(routes.settings, "TIKTOK_LIVE_TITLE_MODE", "enforce")
+        monkeypatch.setattr(routes, "send_webhook", send)
+        for live, title in [(True, "other"), (True, None), (False, "Playtopia")]:
+            monkeypatch.setattr(routes.checker, "is_live", AsyncMock(return_value=SimpleNamespace(is_live=live, live_title=title)))
+            with pytest.raises(HTTPException) as exc:
+                await routes.force_notify(1, session=session, user={"username": "admin"})
+            assert exc.value.status_code == 409
+        send.assert_not_awaited()
+    asyncio.run(run())
