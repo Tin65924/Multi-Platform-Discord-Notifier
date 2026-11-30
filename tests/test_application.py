@@ -303,6 +303,28 @@ def test_fresh_live_notifies_and_caches():
     assert sink.rows[0].notified is True
 
 
+def test_fresh_avatar_is_used_in_current_notification_without_overriding_custom_image():
+    from app.infrastructure.persistence.repos import payload_builder
+
+    async def run(custom_image):
+        repo = FakeRepo([_card(1, "a", avatar_url="https://old/image", image_url=custom_image)])
+        notifier = FakeNotifier()
+        await run_platform_sweep(
+            checker=FakeChecker({"a": CheckResult(CheckOutcome.LIVE, "a", "room1")}),
+            repo=repo, sessions=FakeSessions(), sink=FakeSink(), notifier=notifier,
+            profiles=FakeProfiles(avatar="https://new/image"),
+            build_payload=payload_builder("tiktok"),
+            target=WebhookTarget(url="http://wh"), notify_on=True, room_cache={},
+            clock=FrozenClock(), config=SweepConfig(per_check_sleep=0))
+        return notifier.sent[0], repo
+
+    payload, repo = asyncio.run(run(None))
+    assert payload["embeds"][0]["image"]["url"] == "https://new/image"
+    assert repo.by_id[1].avatar_url == "https://new/image"
+    payload, _ = asyncio.run(run("https://custom/image"))
+    assert payload["embeds"][0]["image"]["url"] == "https://custom/image"
+
+
 def test_dedup_skips_send_but_touches_live():
     repo = FakeRepo([_card(1, "a", is_live=True, last_room_id="room1")])
     out, repo, sink, notifier, sessions = _run(
