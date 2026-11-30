@@ -12,7 +12,7 @@ import httpx
 from app.infrastructure.checkers.tiktok import TikTokChecker
 from app.uploads import feed, page, publication
 
-HANDLES = ("czennnnnnn", "yammnie", "mindanaopt")
+HANDLES = ("czennnnnnn", "yammnie", "mindanaopt", "deltaray", "officialdeltaray", "arelleisure")
 ROUNDS = 12
 INTERVAL = 60
 
