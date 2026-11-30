@@ -316,7 +316,8 @@ async def upload_loop():
                     except Exception as exc:
                         log.warning("upload check failed sub=%d error=%s", sub_id, type(exc).__name__)
                     await asyncio.sleep(1)
-                log.info("TikTok uploads mode=%s results=%s", settings.TIKTOK_UPLOAD_MODE, dict(counts))
+                log.info("TikTok uploads mode=%s results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
+                         dict(counts), round((time.monotonic() - started) * 1000))
             except Exception as exc:
                 log.warning("upload sweep unavailable: %s", type(exc).__name__)
             await asyncio.sleep(max(1, PERIOD - (time.monotonic() - started)))
