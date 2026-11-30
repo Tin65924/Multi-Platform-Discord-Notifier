@@ -1,9 +1,8 @@
 """TikTok status checks — TikTokLive lib, only what the notifier needs.
 
 We need exactly two facts per creator:
-  1. is_live: bool (via TikTokLiveClient.is_live)
-  2. room_id: stable id of the current live session, for dedup
-     (via web.fetch_room_id_from_api, only called when live)
+  1. is_live: bool (from the TikTok user-room response)
+  2. room_id: stable id of the current live session, when provided, for dedup
 
 Plus, rarely: profile identity (canonical name, numeric id, avatar) for
 rename-follow and auto avatars — one shared page fetch, best-effort.
@@ -223,7 +222,20 @@ class TikTokChecker:
             referer = f"https://www.tiktok.com/@{clean}/live"
             client.params.update(referer=referer, root_referer=referer)
             try:
-                live = await asyncio.wait_for(client.fetch_is_live(unique_id=clean), timeout=12)
+                data = await asyncio.wait_for(
+                    FetchRoomIdAPIRoute.fetch_user_room_data(client, clean), timeout=12,
+                )
+                payload = data["data"]
+                status = payload["liveRoom"]["status"]
+                user = payload.get("user") or {}
+                identity = user.get("uniqueId")
+                if identity is not None and (not isinstance(identity, str) or identity.lower() != clean):
+                    raise ValueError("creator identity mismatch")
+                # The upstream library treats every value except 4 as LIVE.
+                # Unknown/malformed statuses must not trigger notifications.
+                if type(status) is not int or status not in (2, 4):
+                    raise ValueError("unrecognized live status")
+                live = status == 2
             except UserNotFoundError:
                 # TikTokLive raises this for accounts that cannot go LIVE or
                 # have never gone LIVE as well as missing accounts. It is not
@@ -246,14 +258,9 @@ class TikTokChecker:
                 return LiveInfo(is_live=False, username=clean)
             # A failed room-id lookup must preserve the confirmed LIVE result.
             room_id = f"live-{clean}"
-            try:
-                rid = await asyncio.wait_for(
-                    client.fetch_room_id_from_api(unique_id=f"@{clean}"), timeout=10,
-                )
-                if rid:
-                    room_id = str(rid)
-            except Exception as e:
-                logger.debug(f"room_id failed user={clean} err={type(e).__name__}")
+            rid = str(user.get("roomId") or "")
+            if rid.isdecimal() and int(rid) > 0:
+                room_id = rid
             title = None
             try:
                 room = await asyncio.wait_for(client.fetch_room_info(unique_id=clean), timeout=10)
