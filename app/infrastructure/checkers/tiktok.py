@@ -1,9 +1,8 @@
 """TikTok status checks — TikTokLive lib, only what the notifier needs.
 
 We need exactly two facts per creator:
-  1. is_live: bool (via TikTokLiveClient.is_live)
-  2. room_id: stable id of the current live session, for dedup
-     (via web.fetch_room_id_from_api, only called when live)
+  1. is_live: bool (from the TikTok user-room response)
+  2. room_id: stable id of the current live session, when provided, for dedup
 
 Plus, rarely: profile identity (canonical name, numeric id, avatar) for
 rename-follow and auto avatars — one shared page fetch, best-effort.
@@ -30,6 +29,7 @@ except Exception:
     _settings = None
 
 _session_logged = False
+PROFILE_FALLBACK_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass
@@ -100,6 +100,37 @@ async def close_profile_client():
     if _profile_client is not None:
         await _profile_client.aclose()
         _profile_client = None
+
+
+async def _confirmed_profile_live(web, clean: str) -> str | None:
+    """Require a matching public profile and an independently alive room.
+
+    A missing room, stale profile, blocked page or failed alive check is
+    inconclusive. It never establishes that a creator is offline.
+    """
+    try:
+        async with asyncio.timeout(12):
+            async with _profile_http().stream("GET", f"https://www.tiktok.com/@{clean}") as response:
+                response.raise_for_status()
+                data = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=32768):
+                    if len(data) + len(chunk) > 2 * 1024 * 1024:
+                        return None
+                    data.extend(chunk)
+        match = _PROFILE_RE.search(data.decode("utf-8", errors="replace"))
+        if not match:
+            return None
+        user = json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+        if not isinstance(user.get("uniqueId"), str) or user["uniqueId"].lower() != clean:
+            return None
+        room = str(user.get("roomId") or "")
+        if not room.isascii() or not room.isdecimal() or len(room) > 20 or int(room) <= 0:
+            return None
+        alive = await asyncio.wait_for(web.fetch_is_live(room_id=int(room)), timeout=10)
+        return room if alive is True else None
+    except Exception as exc:
+        logger.info("tiktok profile live fallback unavailable user=%s err=%s", clean, type(exc).__name__)
+        return None
 
 
 async def _apply_auth(web):
@@ -223,7 +254,20 @@ class TikTokChecker:
             referer = f"https://www.tiktok.com/@{clean}/live"
             client.params.update(referer=referer, root_referer=referer)
             try:
-                live = await asyncio.wait_for(client.fetch_is_live(unique_id=clean), timeout=12)
+                data = await asyncio.wait_for(
+                    FetchRoomIdAPIRoute.fetch_user_room_data(client, clean), timeout=12,
+                )
+                payload = data["data"]
+                status = payload["liveRoom"]["status"]
+                user = payload.get("user") or {}
+                identity = user.get("uniqueId")
+                if identity is not None and (not isinstance(identity, str) or identity.lower() != clean):
+                    raise ValueError("creator identity mismatch")
+                # The upstream library treats every value except 4 as LIVE.
+                # Unknown/malformed statuses must not trigger notifications.
+                if type(status) is not int or status not in (2, 4):
+                    raise ValueError("unrecognized live status")
+                live = status == 2
             except UserNotFoundError:
                 # TikTokLive raises this for accounts that cannot go LIVE or
                 # have never gone LIVE as well as missing accounts. It is not
@@ -238,6 +282,15 @@ class TikTokChecker:
                     "html" if body[:32].lower().startswith(("<!doctype", "<html")) else "other"
                 )
                 logger.info("tiktok check failed user=%s err=invalid_json body_kind=%s", clean, kind)
+                try:
+                    room = await asyncio.wait_for(_confirmed_profile_live(client, clean),
+                                                  timeout=PROFILE_FALLBACK_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    logger.info("tiktok profile live fallback unavailable user=%s err=timeout", clean)
+                    room = None
+                if room is not None:
+                    logger.info("tiktok live recovered user=%s source=profile_alive", clean)
+                    return LiveInfo(is_live=True, username=clean, room_id=room)
                 return LiveInfo(is_live=False, username=clean, error="check_failed")
             except Exception as e:
                 logger.info(f"tiktok check failed user={clean} err={type(e).__name__}")
@@ -246,14 +299,9 @@ class TikTokChecker:
                 return LiveInfo(is_live=False, username=clean)
             # A failed room-id lookup must preserve the confirmed LIVE result.
             room_id = f"live-{clean}"
-            try:
-                rid = await asyncio.wait_for(
-                    client.fetch_room_id_from_api(unique_id=f"@{clean}"), timeout=10,
-                )
-                if rid:
-                    room_id = str(rid)
-            except Exception as e:
-                logger.debug(f"room_id failed user={clean} err={type(e).__name__}")
+            rid = str(user.get("roomId") or "")
+            if rid.isdecimal() and int(rid) > 0:
+                room_id = rid
             title = None
             try:
                 room = await asyncio.wait_for(client.fetch_room_info(unique_id=clean), timeout=10)

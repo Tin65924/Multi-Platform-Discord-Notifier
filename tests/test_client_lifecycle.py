@@ -31,6 +31,7 @@ def clients(monkeypatch):
 
     monkeypatch.setattr(tt._settings, "TIKTOK_SESSION_ID", "")
     monkeypatch.setattr(tt._settings, "TT_COOKIE_PROVIDER", "off")
+    monkeypatch.setattr(tt, "_confirmed_profile_live", AsyncMock(return_value=None))
     return install
 
 
@@ -120,7 +121,7 @@ def test_title_fallback_rechecks_identity_and_live_room(clients, identity, room,
         if request.url.path.endswith("/room/info_by_user/"):
             return httpx.Response(200, json={"data": {}})
         calls += 1
-        if calls <= 2:
+        if calls <= 1:
             return response(request, live=True, room="456")
         return httpx.Response(200, json={"message": "", "data": {
             "user": {"uniqueId": identity, "roomId": room},
@@ -132,6 +133,82 @@ def test_title_fallback_rechecks_identity_and_live_room(clients, identity, room,
             result = await checker.is_live("live")
             assert result.is_live and result.room_id == "456"
             assert result.live_title == expected
+        finally:
+            await checker.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status, identity", [(0, "test"), (3, "test"), (None, "test"),
+                                               (True, "test"), ("2", "test"), (2, "other")])
+def test_unknown_status_or_mismatched_identity_is_inconclusive(clients, status, identity):
+    def handler(request):
+        return httpx.Response(200, json={"message": "", "data": {
+            "user": {"uniqueId": identity, "roomId": "456"},
+            "liveRoom": {"status": status}}})
+    clients(handler)
+
+    async def run():
+        checker = tt.TikTokChecker(pool_size=1)
+        try:
+            result = await checker.is_live("test")
+            assert result.error == "check_failed"
+            assert not result.is_live
+        finally:
+            await checker.aclose()
+
+    asyncio.run(run())
+
+
+def test_live_room_id_reuses_status_response(clients):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/room/info_by_user/"):
+            return httpx.Response(200, json={"data": {"id_str": "456", "status": 2, "title": "LIVE"}})
+        return response(request, live=True, room="456")
+
+    clients(handler)
+
+    async def run():
+        checker = tt.TikTokChecker(pool_size=1)
+        try:
+            result = await checker.is_live("test")
+            assert result.is_live and result.room_id == "456"
+            assert sum(path.endswith("/api-live/user/room/") for path in paths) == 1
+        finally:
+            await checker.aclose()
+
+    asyncio.run(run())
+
+
+def test_empty_response_recovers_only_confirmed_room(clients, monkeypatch):
+    clients(lambda request: httpx.Response(403, content=b""))
+    monkeypatch.setattr(tt, "_confirmed_profile_live", AsyncMock(return_value="123456789"))
+
+    async def run():
+        checker = tt.TikTokChecker(pool_size=1)
+        try:
+            result = await checker.is_live("creator")
+            assert result.is_live and result.error is None and result.room_id == "123456789"
+        finally:
+            await checker.aclose()
+    asyncio.run(run())
+
+
+def test_slow_profile_fallback_is_inconclusive_and_releases_pool(clients, monkeypatch):
+    clients(lambda request: httpx.Response(403, content=b""))
+    async def slow(*args):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(tt, "_confirmed_profile_live", slow)
+    monkeypatch.setattr(tt, "PROFILE_FALLBACK_TIMEOUT_SECONDS", 0.01)
+
+    async def run():
+        checker = tt.TikTokChecker(pool_size=1)
+        try:
+            result = await checker.is_live("creator")
+            assert result.error == "check_failed" and not result.is_live
+            assert checker.pool_status()["in_use"] == 0
         finally:
             await checker.aclose()
     asyncio.run(run())
