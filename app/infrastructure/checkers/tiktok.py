@@ -43,7 +43,7 @@ class LiveInfo:
 
 
 _PROFILE_RE = re.compile(
-    r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+    rb'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
     re.S,
 )
 _profile_client: httpx.AsyncClient | None = None
@@ -66,23 +66,28 @@ def _profile_http() -> httpx.AsyncClient:
     return _profile_client
 
 
+async def _profile_user(clean: str) -> dict:
+    async with asyncio.timeout(12):
+        async with _profile_http().stream("GET", f"https://www.tiktok.com/@{clean}") as response:
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=32768):
+                if len(data) + len(chunk) > 2 * 1024 * 1024:
+                    return {}
+                data.extend(chunk)
+    match = _PROFILE_RE.search(data)
+    if not match:
+        return {}
+    return json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+
+
 async def fetch_tiktok_profile(handle: str) -> dict | None:
     """Profile page -> {unique_id, user_id, avatar_url}. None on block/fail.
 
     Never raises. One request serves rename-checks, id anchoring and avatars.
     """
     try:
-        r = await _profile_http().get(f"https://www.tiktok.com/@{handle.strip().lstrip('@').lower()}")
-        m = _PROFILE_RE.search(r.text)
-        if not m:
-            return None
-        user = (
-            json.loads(m.group(1))
-            .get("__DEFAULT_SCOPE__", {})
-            .get("webapp.user-detail", {})
-            .get("userInfo", {})
-            .get("user", {})
-        )
+        user = await _profile_user(handle.strip().lstrip("@").lower())
         uid = str(user.get("uniqueId") or "").strip().lower()
         if not uid:
             return None
@@ -110,18 +115,7 @@ async def _confirmed_profile_live(web, clean: str) -> str | None:
     inconclusive. It never establishes that a creator is offline.
     """
     try:
-        async with asyncio.timeout(12):
-            async with _profile_http().stream("GET", f"https://www.tiktok.com/@{clean}") as response:
-                response.raise_for_status()
-                data = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=32768):
-                    if len(data) + len(chunk) > 2 * 1024 * 1024:
-                        return None
-                    data.extend(chunk)
-        match = _PROFILE_RE.search(data.decode("utf-8", errors="replace"))
-        if not match:
-            return None
-        user = json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+        user = await _profile_user(clean)
         if not isinstance(user.get("uniqueId"), str) or user["uniqueId"].lower() != clean:
             return None
         room = str(user.get("roomId") or "")

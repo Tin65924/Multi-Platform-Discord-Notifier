@@ -17,6 +17,36 @@ PIN = "7000000000000000003"
 HOOK = "https://discord.com/api/webhooks/22/test-token"
 
 
+def test_prefetched_checkpoint_cost_and_stale_snapshot(pilot):
+    from sqlalchemy import event
+    statements = []
+    engine = pilot.kw["bind"].sync_engine
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement.split()[0].upper())
+
+    async def run():
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            assert await u.advance(1, HANDLE, "123", [OLD], 1000, "observe", None) is None
+            assert statements == ["UPDATE"]
+            async with pilot() as db:
+                cached = await db.scalar(select(u.Subscription.upload_checkpoint))
+            statements.clear()
+            assert await u.advance(1, HANDLE, "123", [OLD], 1100, "observe", cached) == []
+            assert statements == ["UPDATE"]
+            statements.clear()
+            assert await u.advance(1, HANDLE, "123", [OLD, NEW], 1200, "observe", cached) == [(NEW, 1100)]
+            assert statements == ["UPDATE", "SELECT", "UPDATE"]
+            async with pilot.begin() as db:
+                sub = await db.get(u.Subscription, 1)
+                sub.track_uploads = False
+            assert await u.advance(1, HANDLE, "123", [PIN], 1300, "observe", cached) is None
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+    asyncio.run(run())
+
+
 def profile(ids, owner="123"):
     return {"source": {"data": {"/embed/@pilot": {
         "isReady": True, "isError": False,
