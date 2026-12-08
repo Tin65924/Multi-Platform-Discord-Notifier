@@ -115,8 +115,8 @@ async def advance(sub_id, handle, owner, ids, now, mode, old=_UNLOADED):
         return None
 
 
-async def discard_pending(sub_id, handle, owner, mode, vid, since):
-    """Remove only the exact resolved candidate, preserving concurrent changes."""
+async def discard_pending(sub_id, handle, owner, mode, resolved):
+    """Clear matching resolved entries together; keep concurrent changes."""
     async with async_session() as db:
         for _ in range(4):
             old = (await db.execute(select(Subscription.upload_checkpoint).where(
@@ -125,9 +125,14 @@ async def discard_pending(sub_id, handle, owner, mode, vid, since):
             if not old:
                 return
             checkpoint = json.loads(old)
-            if checkpoint.get("owner") != owner or checkpoint.get("mode") != mode or checkpoint.get("pending", {}).get(vid) != since:
+            if checkpoint.get("owner") != owner or checkpoint.get("mode") != mode:
                 return
-            del checkpoint["pending"][vid]
+            pending = checkpoint.get("pending", {})
+            matches = [vid for vid, since in resolved if pending.get(vid) == since]
+            if not matches:
+                return
+            for vid in matches:
+                del pending[vid]
             result = await db.execute(update(Subscription).where(
                 Subscription.id == sub_id, Subscription.upload_checkpoint == old
             ).values(upload_checkpoint=json.dumps(checkpoint)))
@@ -177,7 +182,6 @@ async def notice(client, sub_id, handle, vid, published, mode):
             await db.commit()
         except IntegrityError:
             await db.rollback()
-            await db.refresh(sub)
             row = await db.get(UploadNotice, vid)
             if row and row.handle == handle and row.status == "claimed":
                 return "in_flight"
@@ -189,14 +193,20 @@ async def notice(client, sub_id, handle, vid, published, mode):
                 return "duplicate"
             if time.time() < retry_at:
                 return "rate_limited"
+            # Rollback expired the subscription. Only reload it for a due retry.
+            sub = await db.get(Subscription, sub_id)
+            if not sub or not sub.enabled or not sub.track_uploads or sub.platform != "tiktok" or sub.tiktok_username != handle:
+                return "removed"
+            url = destination(await db.get(GlobalSettings, 1))
+            if not url:
+                return "deferred"
             old_status = row.status
             claimed = await db.execute(update(UploadNotice).where(
                 UploadNotice.video_id == vid, UploadNotice.handle == handle,
                 UploadNotice.status == old_status).values(status="claimed"))
             await db.commit()
             if claimed.rowcount != 1:
-                return "duplicate"
-            await db.refresh(row)
+                return "in_flight"
         if not url:
             return status
         if not 0 <= time.time() - published <= MAX_AGE:
@@ -287,6 +297,7 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED):
         return
     candidates = changes
     counts["checked"] += 1
+    resolved = []
     for vid, since in candidates:
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
@@ -309,7 +320,9 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED):
             counts["outside_window"] += 1
             log.info("upload outside window sub=%d video=%s published=%d previous_check=%d observed=%d",
                      sub_id, vid, published, since, now)
-        await discard_pending(sub_id, handle, owner, mode, vid, since)
+        resolved.append((vid, since))
+    if resolved:
+        await discard_pending(sub_id, handle, owner, mode, resolved)
 
 
 async def upload_loop():

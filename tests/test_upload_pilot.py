@@ -274,6 +274,47 @@ def test_relay_unmarked_429_is_not_retried(pilot, monkeypatch):
     asyncio.run(run())
 
 
+def test_batch_cleanup_preserves_changed_and_unresolved_candidates(pilot):
+    from sqlalchemy import event
+    engine = pilot.kw["bind"].sync_engine
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement.split()[0].upper())
+
+    async def run():
+        ids = [str(int(OLD) + i) for i in range(20)]
+        await u.advance(1, HANDLE, "123", [], 1000, "observe")
+        await u.advance(1, HANDLE, "123", ids, 1100, "observe")
+        resolved = [(vid, 1000) for vid in ids[:-2]]
+        resolved.append((ids[-2], 999))
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            await u.discard_pending(1, HANDLE, "123", "observe", resolved)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert statements == ["SELECT", "UPDATE"]
+        async with pilot() as db:
+            raw = await db.scalar(select(u.Subscription.upload_checkpoint))
+            assert json.loads(raw)["pending"] == dict.fromkeys(ids[-2:], 1000)
+    asyncio.run(run())
+
+
+def test_retry_returns_database_connection_before_discord_post(pilot):
+    engine = pilot.kw["bind"].sync_engine
+    async def serve(request):
+        assert engine.pool.checkedout() == 0
+        return httpx.Response(204)
+
+    async def run():
+        async with pilot.begin() as db:
+            db.add(u.UploadNotice(video_id=NEW, handle=HANDLE, status="retry:1"))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            result = await u.notice(client, 1, HANDLE, NEW, int(u.time.time()), "deliver")
+            assert result == "sent"
+    asyncio.run(run())
+
+
 def test_in_flight_candidate_survives_concurrent_sweep_and_429(pilot, monkeypatch):
     clock = [1000]
     monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
