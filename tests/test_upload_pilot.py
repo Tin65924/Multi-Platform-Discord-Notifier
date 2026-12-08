@@ -315,6 +315,37 @@ def test_retry_returns_database_connection_before_discord_post(pilot):
     asyncio.run(run())
 
 
+def test_upload_loop_spaces_fast_failed_and_slow_checks(pilot, monkeypatch):
+    clock = [0.0]
+    starts, sleeps = [], []
+    durations = iter([0.25, 1.5, 0.25])
+
+    async def check(*args):
+        starts.append(clock[0])
+        clock[0] += next(durations)
+        if len(starts) == 1:
+            raise ValueError("failed feed")
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+        if len(starts) == 3:
+            raise asyncio.CancelledError
+
+    async def run():
+        async with pilot.begin() as db:
+            db.add_all([u.Subscription(id=i, platform="tiktok", tiktok_username=f"pilot{i}")
+                        for i in (2, 3)])
+        monkeypatch.setattr(u, "check", check)
+        monkeypatch.setattr(u, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(u, "asyncio", SimpleNamespace(sleep=sleep))
+        with pytest.raises(asyncio.CancelledError):
+            await u.upload_loop()
+        assert starts == [0.0, 1.0, 2.5]
+        assert sleeps == [0.75, u.PERIOD - 2.75]
+    asyncio.run(run())
+
+
 def test_in_flight_candidate_survives_concurrent_sweep_and_429(pilot, monkeypatch):
     clock = [1000]
     monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))

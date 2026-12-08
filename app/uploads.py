@@ -344,13 +344,19 @@ async def upload_loop():
                     log.info("TikTok upload roster eligible=%d creators=%s", len(roster),
                              ",".join(f"{sub_id}:@{handle}" for sub_id, handle in roster))
                     previous_roster = roster
+                next_start = started
                 for sub_id, handle, checkpoint in creators:
+                    # Space feed checks by their start times, including failed
+                    # checks. Slow requests already consume the pacing interval.
+                    delay = next_start - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    next_start = time.monotonic() + 1
                     try:
                         await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts, checkpoint)
                     except Exception as exc:
                         counts["check_exception"] += 1
                         log.warning("upload check failed sub=%d error=%s", sub_id, type(exc).__name__)
-                    await asyncio.sleep(1)
                 log.info("TikTok uploads mode=%s eligible=%d results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
                          len(creators), dict(counts), round((time.monotonic() - started) * 1000))
             except Exception as exc:
