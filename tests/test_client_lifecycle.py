@@ -182,6 +182,65 @@ def test_live_room_id_reuses_status_response(clients):
     asyncio.run(run())
 
 
+def test_optional_restricted_title_cooldown_is_room_scoped(clients, monkeypatch):
+    state = {"room": "456", "title": None, "live": True}
+    calls = []
+    clock = [1000.0]
+    monkeypatch.setattr(tt, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(tt._settings, "TIKTOK_LIVE_TITLE_MODE", "observe")
+
+    def handler(request):
+        if request.url.path.endswith("/room/info_by_user/"):
+            calls.append(state["room"])
+            return httpx.Response(200, json={"data": {"prompts": "unavailable"}})
+        return httpx.Response(200, json={"message": "", "data": {
+            "user": {"uniqueId": "pilot", "roomId": state["room"]},
+            "liveRoom": {"status": 2 if state["live"] else 4, "title": state["title"]}}})
+
+    clients(handler)
+
+    async def run():
+        checker = tt.TikTokChecker(1)
+        try:
+            assert (await checker.is_live("pilot")).is_live
+            assert (await checker.is_live("pilot")).is_live
+            assert calls == ["456"]
+            state["title"] = "Playtopia"
+            assert (await checker.is_live("pilot")).live_title == "Playtopia"
+            state["title"] = None
+            clock[0] += 600
+            await checker.is_live("pilot")
+            state["room"] = "789"
+            await checker.is_live("pilot")
+            state["live"] = False
+            assert not (await checker.is_live("pilot")).is_live
+            state["live"] = True
+            await checker.is_live("pilot")
+            monkeypatch.setattr(tt._settings, "TIKTOK_LIVE_TITLE_MODE", "enforce")
+            await checker.is_live("pilot")
+            monkeypatch.setattr(tt._settings, "TIKTOK_LIVE_TITLE_MODE", "off")
+            assert (await checker.is_live("pilot")).is_live
+            assert calls == ["456", "456", "789", "789", "789"]
+        finally:
+            await checker.aclose()
+    asyncio.run(run())
+
+
+def test_ambiguous_user_recovered_only_with_confirmed_profile(clients, monkeypatch):
+    clients(lambda request: httpx.Response(200, json={"message": "user_not_found"}))
+    fallback = AsyncMock(side_effect=["24680", None])
+    monkeypatch.setattr(tt, "_confirmed_profile_live", fallback)
+
+    async def run():
+        checker = tt.TikTokChecker(1)
+        try:
+            assert (await checker.is_live("pilot")).room_id == "24680"
+            assert (await checker.is_live("pilot")).error == "live_unavailable"
+        finally:
+            await checker.aclose()
+    asyncio.run(run())
+
+
 def test_empty_response_recovers_only_confirmed_room(clients, monkeypatch):
     clients(lambda request: httpx.Response(403, content=b""))
     monkeypatch.setattr(tt, "_confirmed_profile_live", AsyncMock(return_value="123456789"))

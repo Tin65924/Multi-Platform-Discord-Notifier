@@ -303,6 +303,7 @@ async def check(client, sub_id, handle, mode, counts):
 
 
 async def upload_loop():
+    previous_roster = None
     async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=2),
                                  follow_redirects=False) as client:
         while True:
@@ -314,14 +315,20 @@ async def upload_loop():
                                 .where(Subscription.platform == "tiktok", Subscription.enabled.is_(True),
                                        Subscription.track_uploads.is_(True))
                                 .order_by(Subscription.id))).all()
+                roster = tuple((sub_id, handle) for sub_id, handle in creators)
+                if roster != previous_roster:
+                    log.info("TikTok upload roster eligible=%d creators=%s", len(roster),
+                             ",".join(f"{sub_id}:@{handle}" for sub_id, handle in roster))
+                    previous_roster = roster
                 for sub_id, handle in creators:
                     try:
                         await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts)
                     except Exception as exc:
+                        counts["check_exception"] += 1
                         log.warning("upload check failed sub=%d error=%s", sub_id, type(exc).__name__)
                     await asyncio.sleep(1)
-                log.info("TikTok uploads mode=%s results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
-                         dict(counts), round((time.monotonic() - started) * 1000))
+                log.info("TikTok uploads mode=%s eligible=%d results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
+                         len(creators), dict(counts), round((time.monotonic() - started) * 1000))
             except Exception as exc:
                 log.warning("upload sweep unavailable: %s", type(exc).__name__)
             await asyncio.sleep(max(1, PERIOD - (time.monotonic() - started)))
