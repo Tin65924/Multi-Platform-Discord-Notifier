@@ -31,6 +31,7 @@ def clients(monkeypatch):
 
     monkeypatch.setattr(tt._settings, "TIKTOK_SESSION_ID", "")
     monkeypatch.setattr(tt._settings, "TT_COOKIE_PROVIDER", "off")
+    monkeypatch.setattr(tt, "_confirmed_profile_live", AsyncMock(return_value=None))
     return install
 
 
@@ -120,7 +121,7 @@ def test_title_fallback_rechecks_identity_and_live_room(clients, identity, room,
         if request.url.path.endswith("/room/info_by_user/"):
             return httpx.Response(200, json={"data": {}})
         calls += 1
-        if calls <= 2:
+        if calls == 1:
             return response(request, live=True, room="456")
         return httpx.Response(200, json={"message": "", "data": {
             "user": {"uniqueId": identity, "roomId": room},
