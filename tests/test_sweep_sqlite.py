@@ -109,6 +109,35 @@ def _logs(handle):
     return asyncio.run(_go())
 
 
+def test_inconclusive_stamp_uses_one_write_and_rejects_stale_handles(db):
+    from sqlalchemy import event, select
+    from app.infrastructure.persistence.database import async_session, engine
+    from app.infrastructure.persistence.models import Subscription
+    from app.infrastructure.persistence.repos import SubscriptionRepo
+
+    _add_sub("creator")
+    writes = []
+
+    def capture(conn, cursor, sql, *args):
+        writes.append(sql.upper())
+
+    async def run():
+        async with async_session() as session:
+            sub_id = await session.scalar(select(Subscription.id))
+        repo = SubscriptionRepo()
+        now = datetime.now(UTC)
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            assert not await repo.stamp_inconclusive(sub_id, "previous_handle", now)
+            assert await repo.stamp_inconclusive(sub_id, "creator", now)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
+        assert len(writes) == 2
+        assert all(sql.startswith("UPDATE") and "RETURNING" not in sql for sql in writes)
+    asyncio.run(run())
+    assert _sub("creator")["checked"] is not None
+
+
 def test_offline_sweep_end_to_end(db, monkeypatch):
     _add_sub("offline_anna")
     out, sent = _run_poll(monkeypatch, {})
