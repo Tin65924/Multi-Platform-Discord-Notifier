@@ -11,13 +11,14 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
 import httpx
 from TikTokLive.client.web.web_client import TikTokWebClient
 from TikTokLive.client.web.routes.fetch_room_id_api import FetchRoomIdAPIRoute
-from TikTokLive.client.errors import UserNotFoundError  # type: ignore
+from TikTokLive.client.errors import AgeRestrictedError, UserNotFoundError  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ class LiveInfo:
 
 
 _PROFILE_RE = re.compile(
-    r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+    rb'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
     re.S,
 )
 _profile_client: httpx.AsyncClient | None = None
@@ -65,23 +66,28 @@ def _profile_http() -> httpx.AsyncClient:
     return _profile_client
 
 
+async def _profile_user(clean: str) -> dict:
+    async with asyncio.timeout(12):
+        async with _profile_http().stream("GET", f"https://www.tiktok.com/@{clean}") as response:
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=32768):
+                if len(data) + len(chunk) > 2 * 1024 * 1024:
+                    return {}
+                data.extend(chunk)
+    match = _PROFILE_RE.search(data)
+    if not match:
+        return {}
+    return json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+
+
 async def fetch_tiktok_profile(handle: str) -> dict | None:
     """Profile page -> {unique_id, user_id, avatar_url}. None on block/fail.
 
     Never raises. One request serves rename-checks, id anchoring and avatars.
     """
     try:
-        r = await _profile_http().get(f"https://www.tiktok.com/@{handle.strip().lstrip('@').lower()}")
-        m = _PROFILE_RE.search(r.text)
-        if not m:
-            return None
-        user = (
-            json.loads(m.group(1))
-            .get("__DEFAULT_SCOPE__", {})
-            .get("webapp.user-detail", {})
-            .get("userInfo", {})
-            .get("user", {})
-        )
+        user = await _profile_user(handle.strip().lstrip("@").lower())
         uid = str(user.get("uniqueId") or "").strip().lower()
         if not uid:
             return None
@@ -109,18 +115,7 @@ async def _confirmed_profile_live(web, clean: str) -> str | None:
     inconclusive. It never establishes that a creator is offline.
     """
     try:
-        async with asyncio.timeout(12):
-            async with _profile_http().stream("GET", f"https://www.tiktok.com/@{clean}") as response:
-                response.raise_for_status()
-                data = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=32768):
-                    if len(data) + len(chunk) > 2 * 1024 * 1024:
-                        return None
-                    data.extend(chunk)
-        match = _PROFILE_RE.search(data.decode("utf-8", errors="replace"))
-        if not match:
-            return None
-        user = json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+        user = await _profile_user(clean)
         if not isinstance(user.get("uniqueId"), str) or user["uniqueId"].lower() != clean:
             return None
         room = str(user.get("roomId") or "")
@@ -182,6 +177,7 @@ class TikTokChecker:
             self._available.put_nowait(slot)
         self._close_lock = asyncio.Lock()
         self._closing = False
+        self._restricted_titles: dict[str, tuple[str, float]] = {}
 
     def start(self) -> None:
         """Allow a new lifespan after the previous one was fully closed."""
@@ -201,11 +197,13 @@ class TikTokChecker:
                 "closing": self._closing}
 
     def evict_missing(self, alive: set[str]) -> int:
-        """Compatibility hook: the pool retains no per-creator state."""
-        return 0
+        missing = self._restricted_titles.keys() - alive
+        for handle in missing:
+            self.drop(handle)
+        return len(missing)
 
     def drop(self, clean: str) -> None:
-        """No cached account/room data to invalidate; never close an active lease."""
+        self._restricted_titles.pop(clean, None)
 
     async def aclose(self) -> None:
         """Drain active leases and close every allocated client, once.
@@ -232,6 +230,7 @@ class TikTokChecker:
             finally:
                 for slot in held:
                     self._available.put_nowait(slot)
+                self._restricted_titles.clear()
 
     async def is_live(self, username: str) -> LiveInfo:
         clean = username.strip().lstrip("@").lower()
@@ -268,20 +267,17 @@ class TikTokChecker:
                 if type(status) is not int or status not in (2, 4):
                     raise ValueError("unrecognized live status")
                 live = status == 2
-            except UserNotFoundError:
-                # TikTokLive raises this for accounts that cannot go LIVE or
-                # have never gone LIVE as well as missing accounts. It is not
-                # proof of a rename or of an offline transition.
-                logger.info("tiktok live unavailable user=%s reason=user_not_found_ambiguous", clean)
-                return LiveInfo(is_live=False, username=clean, error="live_unavailable")
-            except json.JSONDecodeError as exc:
-                # Empty, challenged and otherwise non-JSON upstream responses
-                # cannot establish live status. Avoid logging response bodies.
-                body = exc.doc.lstrip()
-                kind = "empty" if not body else (
-                    "html" if body[:32].lower().startswith(("<!doctype", "<html")) else "other"
-                )
-                logger.info("tiktok check failed user=%s err=invalid_json body_kind=%s", clean, kind)
+            except (UserNotFoundError, json.JSONDecodeError) as exc:
+                if isinstance(exc, UserNotFoundError):
+                    reason = "live_unavailable"
+                    logger.info("tiktok live unavailable user=%s reason=user_not_found_ambiguous", clean)
+                else:
+                    reason = "check_failed"
+                    body = exc.doc.lstrip()
+                    kind = "empty" if not body else (
+                        "html" if body[:32].lower().startswith(("<!doctype", "<html")) else "other"
+                    )
+                    logger.info("tiktok check failed user=%s err=invalid_json body_kind=%s", clean, kind)
                 try:
                     room = await asyncio.wait_for(_confirmed_profile_live(client, clean),
                                                   timeout=PROFILE_FALLBACK_TIMEOUT_SECONDS)
@@ -291,17 +287,31 @@ class TikTokChecker:
                 if room is not None:
                     logger.info("tiktok live recovered user=%s source=profile_alive", clean)
                     return LiveInfo(is_live=True, username=clean, room_id=room)
-                return LiveInfo(is_live=False, username=clean, error="check_failed")
+                return LiveInfo(is_live=False, username=clean, error=reason)
             except Exception as e:
                 logger.info(f"tiktok check failed user={clean} err={type(e).__name__}")
                 return LiveInfo(is_live=False, username=clean, error="check_failed")
             if not live:
+                self.drop(clean)
                 return LiveInfo(is_live=False, username=clean)
             # A failed room-id lookup must preserve the confirmed LIVE result.
             room_id = f"live-{clean}"
             rid = str(user.get("roomId") or "")
             if rid.isdecimal() and int(rid) > 0:
                 room_id = rid
+            result = LiveInfo(is_live=True, room_id=room_id, username=clean)
+            mode = getattr(_settings, "TIKTOK_LIVE_TITLE_MODE", "observe")
+            if mode == "off":
+                return result
+            # The status response can already carry a verified title.
+            primary_title = payload["liveRoom"].get("title")
+            if identity and rid == room_id and isinstance(primary_title, str) and primary_title.strip():
+                result.live_title = primary_title.strip()
+                return result
+            restriction = self._restricted_titles.get(clean)
+            if (mode == "observe" and restriction and restriction[0] == room_id
+                    and time.monotonic() < restriction[1]):
+                return result
             title = None
             try:
                 room = await asyncio.wait_for(client.fetch_room_info(unique_id=clean), timeout=10)
@@ -313,6 +323,11 @@ class TikTokChecker:
                     title = value.strip()
             except Exception as e:
                 logger.info("tiktok live title unavailable user=%s err=%s", clean, type(e).__name__)
+                if isinstance(e, AgeRestrictedError) and mode == "observe" and room_id == rid:
+                    # Short, bounded negative cache for optional metadata only.
+                    if clean not in self._restricted_titles and len(self._restricted_titles) >= 64:
+                        del self._restricted_titles[next(iter(self._restricted_titles))]
+                    self._restricted_titles[clean] = (room_id, time.monotonic() + 600)
             if title is None:
                 try:
                     data = await asyncio.wait_for(FetchRoomIdAPIRoute.fetch_user_room_data(client, clean), timeout=10)

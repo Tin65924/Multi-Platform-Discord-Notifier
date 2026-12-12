@@ -17,6 +17,36 @@ PIN = "7000000000000000003"
 HOOK = "https://discord.com/api/webhooks/22/test-token"
 
 
+def test_prefetched_checkpoint_cost_and_stale_snapshot(pilot):
+    from sqlalchemy import event
+    statements = []
+    engine = pilot.kw["bind"].sync_engine
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement.split()[0].upper())
+
+    async def run():
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            assert await u.advance(1, HANDLE, "123", [OLD], 1000, "observe", None) is None
+            assert statements == ["UPDATE"]
+            async with pilot() as db:
+                cached = await db.scalar(select(u.Subscription.upload_checkpoint))
+            statements.clear()
+            assert await u.advance(1, HANDLE, "123", [OLD], 1100, "observe", cached) == []
+            assert statements == ["UPDATE"]
+            statements.clear()
+            assert await u.advance(1, HANDLE, "123", [OLD, NEW], 1200, "observe", cached) == [(NEW, 1100)]
+            assert statements == ["UPDATE", "SELECT", "UPDATE"]
+            async with pilot.begin() as db:
+                sub = await db.get(u.Subscription, 1)
+                sub.track_uploads = False
+            assert await u.advance(1, HANDLE, "123", [PIN], 1300, "observe", cached) is None
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+    asyncio.run(run())
+
+
 def profile(ids, owner="123"):
     return {"source": {"data": {"/embed/@pilot": {
         "isReady": True, "isError": False,
@@ -241,6 +271,78 @@ def test_relay_unmarked_429_is_not_retried(pilot, monkeypatch):
             assert await u.notice(c,1,HANDLE,NEW,now,"deliver") == "uncertain"
             assert await u.notice(c,1,HANDLE,NEW,now,"deliver") == "duplicate"
         assert len(calls) == 1
+    asyncio.run(run())
+
+
+def test_batch_cleanup_preserves_changed_and_unresolved_candidates(pilot):
+    from sqlalchemy import event
+    engine = pilot.kw["bind"].sync_engine
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement.split()[0].upper())
+
+    async def run():
+        ids = [str(int(OLD) + i) for i in range(20)]
+        await u.advance(1, HANDLE, "123", [], 1000, "observe")
+        await u.advance(1, HANDLE, "123", ids, 1100, "observe")
+        resolved = [(vid, 1000) for vid in ids[:-2]]
+        resolved.append((ids[-2], 999))
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            await u.discard_pending(1, HANDLE, "123", "observe", resolved)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert statements == ["SELECT", "UPDATE"]
+        async with pilot() as db:
+            raw = await db.scalar(select(u.Subscription.upload_checkpoint))
+            assert json.loads(raw)["pending"] == dict.fromkeys(ids[-2:], 1000)
+    asyncio.run(run())
+
+
+def test_retry_returns_database_connection_before_discord_post(pilot):
+    engine = pilot.kw["bind"].sync_engine
+    async def serve(request):
+        assert engine.pool.checkedout() == 0
+        return httpx.Response(204)
+
+    async def run():
+        async with pilot.begin() as db:
+            db.add(u.UploadNotice(video_id=NEW, handle=HANDLE, status="retry:1"))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            result = await u.notice(client, 1, HANDLE, NEW, int(u.time.time()), "deliver")
+            assert result == "sent"
+    asyncio.run(run())
+
+
+def test_upload_loop_spaces_fast_failed_and_slow_checks(pilot, monkeypatch):
+    clock = [0.0]
+    starts, sleeps = [], []
+    durations = iter([0.25, 1.5, 0.25])
+
+    async def check(*args):
+        starts.append(clock[0])
+        clock[0] += next(durations)
+        if len(starts) == 1:
+            raise ValueError("failed feed")
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+        if len(starts) == 3:
+            raise asyncio.CancelledError
+
+    async def run():
+        async with pilot.begin() as db:
+            db.add_all([u.Subscription(id=i, platform="tiktok", tiktok_username=f"pilot{i}")
+                        for i in (2, 3)])
+        monkeypatch.setattr(u, "check", check)
+        monkeypatch.setattr(u, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(u, "asyncio", SimpleNamespace(sleep=sleep))
+        with pytest.raises(asyncio.CancelledError):
+            await u.upload_loop()
+        assert starts == [0.0, 1.0, 2.5]
+        assert sleeps == [0.75, u.PERIOD - 2.75]
     asyncio.run(run())
 
 

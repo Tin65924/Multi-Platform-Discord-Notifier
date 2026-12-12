@@ -73,42 +73,50 @@ def publication(state, handle, owner, vid):
     return int(item["createTime"])
 
 
-async def advance(sub_id, handle, owner, ids, now, mode):
+_UNLOADED = object()
+
+
+async def advance(sub_id, handle, owner, ids, now, mode, old=_UNLOADED):
     """Commit the snapshot before any external effect. Only the CAS winner proceeds."""
     async with async_session() as db:
         identity = (Subscription.id == sub_id, Subscription.enabled.is_(True), Subscription.track_uploads.is_(True),
                     Subscription.platform == "tiktok", Subscription.tiktok_username == handle,
                     or_(Subscription.tiktok_user_id.is_(None), Subscription.tiktok_user_id == owner))
-        row = (await db.execute(select(Subscription.upload_checkpoint).where(*identity))).first()
-        if row is None:
-            return None
-        old = row[0]
-        prior = json.loads(old) if old else {}
-        if now <= prior.get("at", 0):
-            return None
-        continuing = (prior.get("handle") == handle and prior.get("owner") == owner
-                      and prior.get("mode") == mode and 0 < now - prior.get("at", 0) <= MAX_AGE)
-        pending = {}
-        if continuing:
-            pending = {vid: since for vid, since in prior.get("pending", {}).items()
-                       if VIDEO.fullmatch(vid) and isinstance(since, int) and 0 < now - since <= MAX_AGE}
-            for vid in ids:
-                if vid not in prior.get("ids", []):
-                    pending.setdefault(vid, prior["at"])
-        # A bounded backlog keeps long-running failures from growing without limit.
-        pending = dict(sorted(pending.items(), key=lambda item: item[1], reverse=True)[:100])
-        checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode, pending=pending)
-        result = await db.execute(update(Subscription).where(
-            *identity, Subscription.upload_checkpoint == old
-        ).values(upload_checkpoint=json.dumps(checkpoint)))
-        await db.commit()
-        if result.rowcount != 1 or not continuing:
-            return None
-        return list(pending.items())
+        # The production sweep reads all checkpoints with the roster. An edit or
+        # overlapping sweep can invalidate that snapshot during the HTTP fetch.
+        for _ in range(2):
+            if old is _UNLOADED:
+                row = (await db.execute(select(Subscription.upload_checkpoint).where(*identity))).first()
+                if row is None:
+                    return None
+                old = row[0]
+            prior = json.loads(old) if old else {}
+            if now <= prior.get("at", 0):
+                return None
+            continuing = (prior.get("handle") == handle and prior.get("owner") == owner
+                          and prior.get("mode") == mode and 0 < now - prior.get("at", 0) <= MAX_AGE)
+            pending = {}
+            if continuing:
+                pending = {vid: since for vid, since in prior.get("pending", {}).items()
+                           if VIDEO.fullmatch(vid) and isinstance(since, int) and 0 < now - since <= MAX_AGE}
+                for vid in ids:
+                    if vid not in prior.get("ids", []):
+                        pending.setdefault(vid, prior["at"])
+            # A bounded backlog keeps long-running failures from growing without limit.
+            pending = dict(sorted(pending.items(), key=lambda item: item[1], reverse=True)[:100])
+            checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode, pending=pending)
+            result = await db.execute(update(Subscription).where(
+                *identity, Subscription.upload_checkpoint == old
+            ).values(upload_checkpoint=json.dumps(checkpoint)))
+            await db.commit()
+            if result.rowcount == 1:
+                return list(pending.items()) if continuing else None
+            old = _UNLOADED
+        return None
 
 
-async def discard_pending(sub_id, handle, owner, mode, vid, since):
-    """Remove only the exact resolved candidate, preserving concurrent changes."""
+async def discard_pending(sub_id, handle, owner, mode, resolved):
+    """Clear matching resolved entries together; keep concurrent changes."""
     async with async_session() as db:
         for _ in range(4):
             old = (await db.execute(select(Subscription.upload_checkpoint).where(
@@ -117,9 +125,14 @@ async def discard_pending(sub_id, handle, owner, mode, vid, since):
             if not old:
                 return
             checkpoint = json.loads(old)
-            if checkpoint.get("owner") != owner or checkpoint.get("mode") != mode or checkpoint.get("pending", {}).get(vid) != since:
+            if checkpoint.get("owner") != owner or checkpoint.get("mode") != mode:
                 return
-            del checkpoint["pending"][vid]
+            pending = checkpoint.get("pending", {})
+            matches = [vid for vid, since in resolved if pending.get(vid) == since]
+            if not matches:
+                return
+            for vid in matches:
+                del pending[vid]
             result = await db.execute(update(Subscription).where(
                 Subscription.id == sub_id, Subscription.upload_checkpoint == old
             ).values(upload_checkpoint=json.dumps(checkpoint)))
@@ -169,7 +182,6 @@ async def notice(client, sub_id, handle, vid, published, mode):
             await db.commit()
         except IntegrityError:
             await db.rollback()
-            await db.refresh(sub)
             row = await db.get(UploadNotice, vid)
             if row and row.handle == handle and row.status == "claimed":
                 return "in_flight"
@@ -181,14 +193,20 @@ async def notice(client, sub_id, handle, vid, published, mode):
                 return "duplicate"
             if time.time() < retry_at:
                 return "rate_limited"
+            # Rollback expired the subscription. Only reload it for a due retry.
+            sub = await db.get(Subscription, sub_id)
+            if not sub or not sub.enabled or not sub.track_uploads or sub.platform != "tiktok" or sub.tiktok_username != handle:
+                return "removed"
+            url = destination(await db.get(GlobalSettings, 1))
+            if not url:
+                return "deferred"
             old_status = row.status
             claimed = await db.execute(update(UploadNotice).where(
                 UploadNotice.video_id == vid, UploadNotice.handle == handle,
                 UploadNotice.status == old_status).values(status="claimed"))
             await db.commit()
             if claimed.rowcount != 1:
-                return "duplicate"
-            await db.refresh(row)
+                return "in_flight"
         if not url:
             return status
         if not 0 <= time.time() - published <= MAX_AGE:
@@ -245,7 +263,7 @@ async def latest_public_video(client, handle, expected_owner):
     return max(ids, key=int, default=None)
 
 
-async def check(client, sub_id, handle, mode, counts):
+async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED):
     if not HANDLE.fullmatch(handle):
         counts["invalid_handle"] += 1
         return
@@ -253,6 +271,7 @@ async def check(client, sub_id, handle, mode, counts):
     try:
         state = await page(client, "/embed/@" + handle, b"__FRONTITY_CONNECT_STATE__")
         owner, ids = feed(state, handle)
+        del state
     except PAGE_ERRORS as exc:
         counts["feed_unverified"] += 1
         # Whitelist reasons: exception strings may contain URLs or response data.
@@ -272,16 +291,18 @@ async def check(client, sub_id, handle, mode, counts):
             reason = "invalid_feed"
         log.info("upload feed unverified sub=%d handle=%s reason=%s", sub_id, handle, reason)
         return
-    changes = await advance(sub_id, handle, owner, ids, now, mode)
+    changes = await advance(sub_id, handle, owner, ids, now, mode, checkpoint)
     if changes is None:
         counts["baseline_or_skipped"] += 1
         return
     candidates = changes
     counts["checked"] += 1
+    resolved = []
     for vid, since in candidates:
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
             published = publication(state, handle, owner, vid)
+            del state
         except PAGE_ERRORS as exc:
             counts["date_unverified"] += 1
             log.info("upload date unverified sub=%d video=%s error=%s", sub_id, vid, type(exc).__name__)
@@ -299,10 +320,13 @@ async def check(client, sub_id, handle, mode, counts):
             counts["outside_window"] += 1
             log.info("upload outside window sub=%d video=%s published=%d previous_check=%d observed=%d",
                      sub_id, vid, published, since, now)
-        await discard_pending(sub_id, handle, owner, mode, vid, since)
+        resolved.append((vid, since))
+    if resolved:
+        await discard_pending(sub_id, handle, owner, mode, resolved)
 
 
 async def upload_loop():
+    previous_roster = None
     async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=2),
                                  follow_redirects=False) as client:
         while True:
@@ -310,18 +334,31 @@ async def upload_loop():
             counts = Counter()
             try:
                 async with async_session() as db:
-                    creators = (await db.execute(select(Subscription.id, Subscription.tiktok_username)
+                    creators = (await db.execute(select(Subscription.id, Subscription.tiktok_username,
+                                                       Subscription.upload_checkpoint)
                                 .where(Subscription.platform == "tiktok", Subscription.enabled.is_(True),
                                        Subscription.track_uploads.is_(True))
                                 .order_by(Subscription.id))).all()
-                for sub_id, handle in creators:
+                roster = tuple((sub_id, handle) for sub_id, handle, _ in creators)
+                if roster != previous_roster:
+                    log.info("TikTok upload roster eligible=%d creators=%s", len(roster),
+                             ",".join(f"{sub_id}:@{handle}" for sub_id, handle in roster))
+                    previous_roster = roster
+                next_start = started
+                for sub_id, handle, checkpoint in creators:
+                    # Space feed checks by their start times, including failed
+                    # checks. Slow requests already consume the pacing interval.
+                    delay = next_start - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    next_start = time.monotonic() + 1
                     try:
-                        await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts)
+                        await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts, checkpoint)
                     except Exception as exc:
+                        counts["check_exception"] += 1
                         log.warning("upload check failed sub=%d error=%s", sub_id, type(exc).__name__)
-                    await asyncio.sleep(1)
-                log.info("TikTok uploads mode=%s results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
-                         dict(counts), round((time.monotonic() - started) * 1000))
+                log.info("TikTok uploads mode=%s eligible=%d results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
+                         len(creators), dict(counts), round((time.monotonic() - started) * 1000))
             except Exception as exc:
                 log.warning("upload sweep unavailable: %s", type(exc).__name__)
             await asyncio.sleep(max(1, PERIOD - (time.monotonic() - started)))

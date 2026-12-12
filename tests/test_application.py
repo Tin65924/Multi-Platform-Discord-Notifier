@@ -110,6 +110,11 @@ class FakeRepo:
                         first_not_found_at=c.first_not_found_at)
                 for c in self.cards.values() if c.platform == platform]
 
+    async def stamp_inconclusive(self, sub_id, handle, at):
+        self.calls.append(("stamp_inconclusive", sub_id))
+        card = self.by_id.get(sub_id)
+        return card is not None and card.handle == handle
+
     async def check_in(self, sub_id, at):
         self.calls.append(("check_in", sub_id))
         return self.by_id.get(sub_id)
@@ -376,6 +381,7 @@ def test_inconclusive_keeps_state():
         repo, FakeChecker({"a": CheckResult(CheckOutcome.INCONCLUSIVE, "a",
                                             reason="check_failed")}))
     assert repo.by_id[1].is_live is True  # untouched
+    assert ("stamp_inconclusive", 1) in repo.calls and ("check_in", 1) not in repo.calls
     assert notifier.sent == []
     assert sink.rows[0].is_live is None and sink.rows[0].error == "check_failed"
 

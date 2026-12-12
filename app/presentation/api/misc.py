@@ -38,6 +38,7 @@ async def debug_memory(trace: str = "", user=Depends(require_superadmin)):
     out: dict = {
         "rss_mb": rss_mb(),
         "rss_current_mb": rss_current_mb(),
+        "rss_units": {"rss_mb": "MiB", "rss_current_mb": "MB"},
         "gc_counts": gc.get_count(),
         "gc_garbage": len(gc.garbage),
     }

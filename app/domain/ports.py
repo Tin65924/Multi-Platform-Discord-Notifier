@@ -51,6 +51,10 @@ class SubscriptionRepo(Protocol):
         """All enabled creators on a platform (one short read)."""
         ...
 
+    async def stamp_inconclusive(self, sub_id: int, handle: str, at: datetime) -> bool:
+        """Record a check only if this subscription still tracks the checked handle."""
+        ...
+
     async def check_in(self, sub_id: int, at: datetime) -> CreatorCard | None:
         """Stamp last_checked_at and return the full card. None = removed mid-sweep."""
         ...

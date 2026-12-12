@@ -104,6 +104,15 @@ class SubscriptionRepo:
                             first_not_found_at=s.first_not_found_at)
                     for s in result.scalars().all()]
 
+    async def stamp_inconclusive(self, sub_id: int, handle: str, at: datetime) -> bool:
+        async with async_session() as session:
+            result = await session.execute(update(Subscription).where(
+                Subscription.id == sub_id, Subscription.tiktok_username == handle,
+                Subscription.enabled.is_(True), Subscription.track_live.is_(True)
+            ).values(last_checked_at=at))
+            await session.commit()
+            return result.rowcount == 1
+
     async def check_in(self, sub_id: int, at: datetime) -> CreatorCard | None:
         async with async_session() as session:
             result = await session.scalars(

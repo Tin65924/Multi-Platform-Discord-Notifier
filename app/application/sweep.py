@@ -110,6 +110,16 @@ async def run_platform_sweep(
         duration_ms = int((time.monotonic() - t0) * 1000)
         now = now_clock.now()
 
+        if result.outcome == CheckOutcome.INCONCLUSIVE:
+            sub_id = by_handle[username].id
+            if await repo.stamp_inconclusive(sub_id, username, now):
+                pending.append(SweepRecord(cfg.platform, username, sub_id, None,
+                                           result.reason or "check_failed", False,
+                                           result.room_id, f"inconclusive:{result.reason or 'check_failed'}",
+                                           duration_ms, now))
+            await pace(t0)
+            continue
+
         card = await repo.check_in(by_handle[username].id, now)
         if card is None:
             await pace(t0)
@@ -126,14 +136,6 @@ async def run_platform_sweep(
 
         if card.first_not_found_at is not None and result.outcome in (CheckOutcome.LIVE, CheckOutcome.OFFLINE):
             await repo.clear_not_found(card.id)  # clean read clears the streak
-
-        if result.outcome == CheckOutcome.INCONCLUSIVE:
-            pending.append(SweepRecord(cfg.platform, username, card.id, None,
-                                       result.reason or "check_failed", False,
-                                       result.room_id, f"inconclusive:{result.reason or 'check_failed'}",
-                                       duration_ms, now))
-            await pace(t0)
-            continue
 
         if result.outcome == CheckOutcome.LIVE:
             room_id = result.room_id or fallback_of(username)

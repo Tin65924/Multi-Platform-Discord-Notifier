@@ -20,7 +20,7 @@ _is_running = False
 
 
 def rss_mb() -> float | None:
-    """Process peak RSS in MB (Linux). None where unsupported (local Windows).
+    """Process peak RSS in MiB (Linux). None where unsupported (local Windows).
 
     NOTE: peak never decreases within a process — a flat line means "no new
     highs", not "safe". Use rss_current_mb() for the safety margin.
@@ -53,8 +53,8 @@ def should_recycle(peak: float | None, cur: float | None = None) -> bool:
 
     A stable-high peak (equilibrium) is left alone — restarting it would
     loop forever. Strictly-greater means still growing toward the OOM line.
-    `cur` (/proc current) runs ~20MB above peak on Render and is the real
-    OOM line — recycle early on it even if peak hasn't caught up yet.
+    Peak uses MiB and current uses decimal MB. Each threshold uses the
+    same unit as its corresponding sample.
     """
     global _last_rss
     if cur is not None and cur > 460:
@@ -92,12 +92,12 @@ async def poll_loop():
                 logger.info(
                     f"poll sweep checked={result['checked']}+{yt['checked']}+{kk['checked']} "
                     f"notified={result['notified']}+{yt['notified']}+{kk['notified']} "
-                    f"rss={peak}MB cur={cur}MB "
+                    f"rss={peak}MiB cur={cur}MB "
                     f"checks_ms={round((checks_done - started) * 1000)} "
                     f"maintenance_ms={round((maintenance_done - checks_done) * 1000)}"
                 )
                 if should_recycle(peak, cur):
-                    logger.warning(f"memory ceiling hit (peak {peak}MB cur {cur}MB) — recycling process")
+                    logger.warning(f"memory ceiling hit (peak {peak}MiB cur {cur}MB) — recycling process")
                     import os as _os
 
                     _os._exit(0)
