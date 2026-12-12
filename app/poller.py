@@ -39,13 +39,14 @@ async def poll_cycle():
     mutable except disjoint _last_room_cache keys.
     """
     async with sched_state.sweep_lock:
+        snapshot = await _sweep_settings()
         results = await asyncio.gather(
-            poll_once(), poll_youtube(), poll_kick(), return_exceptions=True
+            poll_once(snapshot), poll_youtube(snapshot), poll_kick(snapshot), return_exceptions=True
         )
         out = []
         for name, r in zip(("tiktok", "youtube", "kick"), results):
             if isinstance(r, Exception):
-                logger.exception(f"poll {name} error {type(r).__name__}")
+                logger.error("poll %s error %s", name, type(r).__name__, exc_info=r)
                 out.append({"checked": 0, "notified": 0})
             else:
                 out.append(r)
@@ -64,21 +65,13 @@ async def poll_cycle_try():
     }
 
 
-async def notifications_enabled(session) -> bool:
-    """Global kill-switch. NULL (pre-migration rows) counts as ON."""
-    gs = await session.get(GlobalSettings, 1)
-    if gs is None or gs.notifications_enabled is None:
-        return True
-    return bool(gs.notifications_enabled)
-
-
-async def get_global_settings():
-    session = await open_session()
-    try:
+async def _sweep_settings():
+    """Read one coherent kill-switch and webhook snapshot per cycle."""
+    async with await open_session() as session:
         gs = await session.get(GlobalSettings, 1)
-        return resolve_webhook_cfg(gs)
-    finally:
-        await session.close()
+        notify_on = gs is None or gs.notifications_enabled is not False
+        return resolve_webhook_cfg(gs), notify_on
+
 
 # --- Composition root --------------------------------------------------------
 # Thin wrappers: resolve config, build infrastructure adapters, run the generic
@@ -106,24 +99,18 @@ async def _run_sweep(platform: str, cache_prefix: str, checker, profiles,
     return result
 
 
-async def poll_once():
+async def poll_once(snapshot=None):
     """TikTok sweep via the generic application sweep (same state machine)."""
-    async with async_session() as session:
-        notify_on = await notifications_enabled(session)
-
-    cfg = await get_global_settings()
+    cfg, notify_on = snapshot if snapshot is not None else await _sweep_settings()
     if not live_destination_ready(cfg[0]):
         logger.warning("poll skipped: no webhook configured in DB or env")
         return {"checked": 0, "notified": 0, "error": "no webhook"}
     return await _run_sweep("tiktok", "tt:", TikTokLivePort(), TikTokProfilePort(),
                             payload_builder("tiktok"), cfg, notify_on)
 
-async def poll_youtube():
+async def poll_youtube(snapshot=None):
     """YouTube sweep via the generic application sweep (no avatar fetch)."""
-    async with async_session() as session:
-        notify_on = await notifications_enabled(session)
-
-    cfg = await get_global_settings()
+    cfg, notify_on = snapshot if snapshot is not None else await _sweep_settings()
     if not live_destination_ready(cfg[0]):
         logger.warning("youtube poll skipped: no webhook configured in DB or env")
         return {"checked": 0, "notified": 0, "error": "no webhook"}
@@ -132,7 +119,7 @@ async def poll_youtube():
                             None, payload_builder("youtube"), cfg, notify_on)
 
 
-async def poll_kick():
+async def poll_kick(snapshot=None):
     """Kick sweep via the generic application sweep (no avatar fetch).
 
     Skipped entirely without KICK_CLIENT_ID/SECRET.
@@ -142,10 +129,7 @@ async def poll_kick():
     kick_secret = settings.KICK_CLIENT_SECRET or ""
     if not kick_checker.configured(kick_id, kick_secret):
         return {"checked": 0, "notified": 0, "skipped": "unconfigured"}
-    async with async_session() as session:
-        notify_on = await notifications_enabled(session)
-
-    cfg = await get_global_settings()
+    cfg, notify_on = snapshot if snapshot is not None else await _sweep_settings()
     if not live_destination_ready(cfg[0]):
         logger.warning("kick poll skipped: no webhook configured in DB or env")
         return {"checked": 0, "notified": 0, "error": "no webhook"}

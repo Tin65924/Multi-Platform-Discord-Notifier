@@ -109,6 +109,26 @@ def _logs(handle):
     return asyncio.run(_go())
 
 
+def test_cycle_reads_global_settings_once(db):
+    from sqlalchemy import event
+    from app import poller
+    from app.infrastructure.persistence.database import engine
+
+    reads = []
+
+    def capture(conn, cursor, sql, *args):
+        if "FROM global_settings" in sql:
+            reads.append(sql)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        result = asyncio.run(poller.poll_cycle())
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+    assert [platform["checked"] for platform in result] == [0, 0, 0]
+    assert len(reads) == 1
+
+
 def test_inconclusive_stamp_uses_one_write_and_rejects_stale_handles(db):
     from sqlalchemy import event, select
     from app.infrastructure.persistence.database import async_session, engine
