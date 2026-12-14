@@ -671,7 +671,7 @@ def test_tiktok_backoff_is_separate_from_discord(monkeypatch):
         for host, header, expected in [
             ("discord.com", "120", 0),
             ("www.tiktok.com", "120", 220),
-            ("www.tiktok.com", "invalid", 160),
+            ("www.tiktok.com", "invalid", 130),
         ]:
             request = httpx.Request("GET", "https://" + host)
             await pace.response(httpx.Response(429, request=request, headers={"Retry-After": header}))

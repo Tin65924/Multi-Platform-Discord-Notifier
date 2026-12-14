@@ -32,7 +32,7 @@ class TikTokPace:
     """Share a cooldown across scheduled feed and video lookups only."""
     def __init__(self):
         self.next_start = 0.0
-        self.backoff = 30
+        self.backoff = 15
 
     async def wait(self, interval):
         delay = self.next_start - time.monotonic()
@@ -45,7 +45,7 @@ class TikTokPace:
             return
         if response.status_code != 429:
             if response.is_success:
-                self.backoff = max(30, self.backoff // 2)
+                self.backoff = 15
             return
         value = response.headers.get("Retry-After", "")
         try:
@@ -54,7 +54,7 @@ class TikTokPace:
         except (ValueError, TypeError, OverflowError, OSError):
             seconds = 0
         delay = max(self.backoff, seconds)
-        self.backoff = min(PERIOD, self.backoff * 2)
+        self.backoff = min(30, self.backoff * 2)
         self.next_start = time.monotonic() + delay
         log.warning("TikTok upload checks rate limited, waiting %.1fs", delay)
 
