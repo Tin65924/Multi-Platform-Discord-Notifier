@@ -28,6 +28,10 @@ VIDEO = re.compile(r"[1-9][0-9]{14,19}")
 
 
 async def page(client, path, script):
+    # Wait outside the page timeout, including for video date requests.
+    pace = getattr(client, "watch_pace", None)
+    if pace is not None:
+        await pace.wait()
     async with asyncio.timeout(12):
         async with client.stream("GET", ROOT + path) as r:
             r.raise_for_status()

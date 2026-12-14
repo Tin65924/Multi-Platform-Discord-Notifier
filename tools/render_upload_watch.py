@@ -13,6 +13,7 @@ import logging
 import threading
 import time
 from collections import Counter
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -39,13 +40,44 @@ ROSTER = {
     32: "saehaki", 43: "supremo0.2", 52: "masterbounty.pt", 53: "jrzhub", 54: "senkupt7",
 }
 INTERVAL = 300
+summary = {"state": "starting"}
+
+
+class Pace:
+    def __init__(self):
+        self.next_request = 0.0
+        self.backoff = 30
+        self.limited = 0
+
+    async def wait(self):
+        await asyncio.sleep(max(0, self.next_request - time.monotonic()))
+        self.next_request = time.monotonic() + INTERVAL / (len(ROSTER) + 3)
+
+    async def response(self, response):
+        if response.status_code != 429:
+            if response.is_success:
+                self.backoff = max(30, self.backoff // 2)
+            return
+        self.limited += 1
+        value = response.headers.get("Retry-After", "")
+        try:
+            delay = int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
+            delay = min(delay, 86400)
+        except (ValueError, TypeError, OverflowError, OSError):
+            delay = 0
+        delay = max(self.backoff, delay)
+        self.backoff = min(300, self.backoff * 2)
+        self.next_request = time.monotonic() + delay
+        logging.warning("TikTok rate limited, pausing watch for %.1fs", delay)
 
 
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b"isolated read-only upload watch\n")
+        self.wfile.write(json.dumps(summary).encode())
 
     def log_message(self, *args):
         pass
@@ -128,6 +160,7 @@ async def recheck_notices(sub_id, handle, previous):
 
 
 async def run():
+    global summary
     engine = watch_engine()
     uploads.async_session = async_sessionmaker(engine, expire_on_commit=False)
     uploads.post_upload = forbidden_post
@@ -140,8 +173,11 @@ async def run():
             if last:
                 print(json.dumps({"event": "prior_verified_candidate", "handle": last.handle,
                                   "video": last.video_id}), flush=True)
-        async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=2),
+        pace = Pace()
+        async with httpx.AsyncClient(timeout=10, event_hooks={"response": [pace.response]},
+                                     limits=httpx.Limits(max_connections=2),
                                      follow_redirects=False) as client:
+            client.watch_pace = pace
             for number in count(1):
                 started = time.monotonic()
                 counts = Counter()
@@ -160,12 +196,13 @@ async def run():
                         counts["check_exception"] += 1
                         print(json.dumps({"round": number, "handle": handle, "error": type(exc).__name__}), flush=True)
                     counts.update(outcomes)
-                    await asyncio.sleep(1)
                 async with uploads.async_session() as db:
                     notice_rows = await db.scalar(select(func.count()).select_from(UploadNotice))
-                print(json.dumps({"round": number, "eligible": len(ROSTER), "counts": dict(counts),
-                                  "notice_rows": notice_rows,
-                                  "elapsed_seconds": round(time.monotonic() - started, 1)}), flush=True)
+                summary = {"round": number, "eligible": len(ROSTER), "counts": dict(counts),
+                           "notice_rows": notice_rows, "verified_count": len(verified),
+                           "completed": int(time.time()), "rate_limits": pace.limited,
+                           "elapsed_seconds": round(time.monotonic() - started, 1)}
+                print(json.dumps(summary), flush=True)
                 if verified:
                     print(json.dumps({"probe": "finished", "reason": "new_upload_rechecked",
                                       "videos": verified}), flush=True)

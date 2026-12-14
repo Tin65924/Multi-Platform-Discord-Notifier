@@ -11,6 +11,26 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from tools import render_upload_watch as watch
 
 
+def test_watch_paces_requests_and_honors_retry_after(monkeypatch):
+    waits = []
+    async def sleep(delay):
+        waits.append(delay)
+
+    async def run():
+        pace = watch.Pace()
+        await pace.wait()
+        await pace.wait()
+        for header in ("120", "invalid", "0"):
+            await pace.response(watch.httpx.Response(429, headers={"Retry-After": header}))
+            await pace.wait()
+        assert waits == [0, 10, 120, 60, 120]
+        assert pace.limited == 3
+
+    monkeypatch.setattr(watch, "time", SimpleNamespace(monotonic=lambda: 100))
+    monkeypatch.setattr(watch, "asyncio", SimpleNamespace(sleep=sleep))
+    asyncio.run(run())
+
+
 def test_render_requires_isolated_persistent_storage(monkeypatch):
     monkeypatch.setenv("RENDER", "true")
     monkeypatch.delenv("UPLOAD_WATCH_DATABASE_URL", raising=False)
