@@ -366,7 +366,7 @@ async def force_notify(sub_id: int, session: AsyncSession = Depends(get_session)
     if (sub.platform or "tiktok").lower() == "tiktok" and settings.TIKTOK_LIVE_TITLE_MODE == "enforce":
         info = await checker.is_live(sub.tiktok_username)
         if not info.is_live or title_eligibility(info.live_title) != "match":
-            raise HTTPException(409, "TikTok LIVE and a title containing Playtopia could not be confirmed. Nothing was sent.")
+            raise HTTPException(409, "Could not verify Playtopia in the current TikTok LIVE title or description. Nothing was sent.")
     gs = await session.get(GlobalSettings, 1)
     webhook_url, ping, msg, everyone, image, color = _webhook_cfg(gs)
     if not live_destination_ready(webhook_url):

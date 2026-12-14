@@ -86,6 +86,10 @@ def test_actual_library_routes_preserve_status_and_room_identity(clients, caplog
 
 @pytest.mark.parametrize("room_payload, expected", [
     ({"id_str": "456", "status": 2, "title": "Playtopia", "extra": 1}, "Playtopia"),
+    ({"id_str": "456", "status": 2, "title": "Grinding", "description": "#PLAYTOPIA"}, "#PLAYTOPIA"),
+    ({"id_str": "456", "status": 2, "desc": "playtopia", "extra": 1}, "playtopia"),
+    ({"id_str": "999", "status": 2, "desc": "playtopia", "extra": 1}, None),
+    ({"id_str": "456", "status": 2, "owner": {"signature": "Playtopia"}, "extra": 1}, None),
     ({"id_str": "999", "status": 2, "title": "Playtopia", "extra": 1}, None),
     ({"id_str": "456", "status": 4, "title": "Playtopia", "extra": 1}, None),
     ({"id_str": "456", "status": 2, "title": " ", "extra": 1}, None),

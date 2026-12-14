@@ -318,7 +318,7 @@ def test_retry_returns_database_connection_before_discord_post(pilot):
 def test_upload_loop_spaces_fast_failed_and_slow_checks(pilot, monkeypatch):
     clock = [0.0]
     starts, sleeps = [], []
-    durations = iter([0.25, 1.5, 0.25])
+    durations = iter([0.25, 11.5, 0.25])
 
     async def check(*args):
         starts.append(clock[0])
@@ -341,8 +341,8 @@ def test_upload_loop_spaces_fast_failed_and_slow_checks(pilot, monkeypatch):
         monkeypatch.setattr(u, "asyncio", SimpleNamespace(sleep=sleep))
         with pytest.raises(asyncio.CancelledError):
             await u.upload_loop()
-        assert starts == [0.0, 1.0, 2.5]
-        assert sleeps == [0.75, u.PERIOD - 2.75]
+        assert starts == [0.0, 10.0, 21.5]
+        assert sleeps == [9.75, u.PERIOD - 21.75]
     asyncio.run(run())
 
 
@@ -662,3 +662,18 @@ def test_manual_upload_uses_separate_destination_and_preserves_history(pilot, mo
     asyncio.run(run())
     expected = {"content": f"Testing upload\n{u.ROOT}/@{HANDLE}/video/{NEW}", "allowed_mentions": {"parse": []}}
     assert sends == ([expected] if case in ("ok", "timeout", "configuration", "upstream") else [])
+
+def test_tiktok_backoff_is_separate_from_discord(monkeypatch):
+    monkeypatch.setattr(u, "time", SimpleNamespace(monotonic=lambda: 100))
+    pace = u.TikTokPace()
+
+    async def run():
+        for host, header, expected in [
+            ("discord.com", "120", 0),
+            ("www.tiktok.com", "120", 220),
+            ("www.tiktok.com", "invalid", 160),
+        ]:
+            request = httpx.Request("GET", "https://" + host)
+            await pace.response(httpx.Response(429, request=request, headers={"Retry-After": header}))
+            assert pace.next_start == expected
+    asyncio.run(run())

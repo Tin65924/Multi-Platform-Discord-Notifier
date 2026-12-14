@@ -6,6 +6,7 @@ import math
 import re
 import time
 from collections import Counter
+from email.utils import parsedate_to_datetime
 
 import httpx
 from sqlalchemy import or_, select, update
@@ -25,6 +26,37 @@ MAX_AGE = 900
 MAX_BYTES = 2 * 1024 * 1024
 HANDLE = re.compile(r"[A-Za-z0-9._]{1,32}")
 VIDEO = re.compile(r"[1-9][0-9]{14,19}")
+
+
+class TikTokPace:
+    """Share a cooldown across scheduled feed and video lookups only."""
+    def __init__(self):
+        self.next_start = 0.0
+        self.backoff = 30
+
+    async def wait(self, interval):
+        delay = self.next_start - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self.next_start = time.monotonic() + interval
+
+    async def response(self, response):
+        if response.request.url.host != "www.tiktok.com":
+            return
+        if response.status_code != 429:
+            if response.is_success:
+                self.backoff = max(30, self.backoff // 2)
+            return
+        value = response.headers.get("Retry-After", "")
+        try:
+            seconds = int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
+            seconds = min(seconds, 86400)
+        except (ValueError, TypeError, OverflowError, OSError):
+            seconds = 0
+        delay = max(self.backoff, seconds)
+        self.backoff = min(PERIOD, self.backoff * 2)
+        self.next_start = time.monotonic() + delay
+        log.warning("TikTok upload checks rate limited, waiting %.1fs", delay)
 
 
 async def page(client, path, script):
@@ -263,7 +295,7 @@ async def latest_public_video(client, handle, expected_owner):
     return max(ids, key=int, default=None)
 
 
-async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED):
+async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace=None):
     if not HANDLE.fullmatch(handle):
         counts["invalid_handle"] += 1
         return
@@ -299,6 +331,8 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED):
     counts["checked"] += 1
     resolved = []
     for vid, since in candidates:
+        if pace is not None:
+            await pace.wait(1)
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
             published = publication(state, handle, owner, vid)
@@ -327,8 +361,9 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED):
 
 async def upload_loop():
     previous_roster = None
+    pace = TikTokPace()
     async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=2),
-                                 follow_redirects=False) as client:
+                                 event_hooks={"response": [pace.response]}, follow_redirects=False) as client:
         while True:
             started = time.monotonic()
             counts = Counter()
@@ -344,16 +379,11 @@ async def upload_loop():
                     log.info("TikTok upload roster eligible=%d creators=%s", len(roster),
                              ",".join(f"{sub_id}:@{handle}" for sub_id, handle in roster))
                     previous_roster = roster
-                next_start = started
+                interval = min(10, PERIOD / (len(creators) + 3))
                 for sub_id, handle, checkpoint in creators:
-                    # Space feed checks by their start times, including failed
-                    # checks. Slow requests already consume the pacing interval.
-                    delay = next_start - time.monotonic()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    next_start = time.monotonic() + 1
+                    await pace.wait(interval)
                     try:
-                        await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts, checkpoint)
+                        await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts, checkpoint, pace)
                     except Exception as exc:
                         counts["check_exception"] += 1
                         log.warning("upload check failed sub=%d error=%s", sub_id, type(exc).__name__)

@@ -23,6 +23,7 @@ from TikTokLive.client.errors import AgeRestrictedError, UserNotFoundError  # ty
 logger = logging.getLogger(__name__)
 
 from ...config import get_settings as _get_settings
+from ...domain.live_title import title_eligibility
 
 try:
     _settings = _get_settings()
@@ -31,6 +32,18 @@ except Exception:
 
 _session_logged = False
 PROFILE_FALLBACK_TIMEOUT_SECONDS = 5.0
+
+
+def _room_text(room):
+    """Use only stream metadata, never profile text or chat messages."""
+    first = None
+    for key in ("title", "description", "desc", "introduction"):
+        value = room.get(key)
+        if isinstance(value, str) and value.strip():
+            if title_eligibility(value) == "match":
+                return value.strip()
+            first = first or value.strip()
+    return first
 
 
 @dataclass
@@ -286,8 +299,12 @@ class TikTokChecker:
                     room = None
                 if room is not None:
                     logger.info("tiktok live recovered user=%s source=profile_alive", clean)
-                    return LiveInfo(is_live=True, username=clean, room_id=room)
-                return LiveInfo(is_live=False, username=clean, error=reason)
+                    user = {"roomId": room}
+                    payload = {"liveRoom": {}}
+                    identity = clean
+                    live = True
+                else:
+                    return LiveInfo(is_live=False, username=clean, error=reason)
             except Exception as e:
                 logger.info(f"tiktok check failed user={clean} err={type(e).__name__}")
                 return LiveInfo(is_live=False, username=clean, error="check_failed")
@@ -304,21 +321,21 @@ class TikTokChecker:
             if mode == "off":
                 return result
             # The status response can already carry a verified title.
-            primary_title = payload["liveRoom"].get("title")
-            if identity and rid == room_id and isinstance(primary_title, str) and primary_title.strip():
-                result.live_title = primary_title.strip()
+            primary_title = _room_text(payload["liveRoom"]) if identity and rid == room_id else None
+            if primary_title and (mode == "observe" or title_eligibility(primary_title) == "match"):
+                result.live_title = primary_title
                 return result
             restriction = self._restricted_titles.get(clean)
             if (mode == "observe" and restriction and restriction[0] == room_id
                     and time.monotonic() < restriction[1]):
                 return result
-            title = None
+            title = primary_title
             try:
                 room = await asyncio.wait_for(client.fetch_room_info(unique_id=clean), timeout=10)
                 room_identity = str(room.get("id_str") or room.get("id") or "") if isinstance(room, dict) else ""
                 valid_room = (room_identity.isdecimal() and room.get("status") == 2
                               and (room_id == f"live-{clean}" or room_id == room_identity))
-                value = room.get("title") if valid_room else None
+                value = _room_text(room) if valid_room else None
                 if isinstance(value, str) and value.strip():
                     title = value.strip()
             except Exception as e:
@@ -337,7 +354,7 @@ class TikTokChecker:
                     room_identity = str(user.get("roomId") or "")
                     if (identity == clean and room_identity.isdecimal() and live_room.get("status") == 2
                             and (room_id == f"live-{clean}" or room_identity == room_id)):
-                        value = live_room.get("title")
+                        value = _room_text(live_room)
                         if isinstance(value, str) and value.strip():
                             title = value.strip()
                 except Exception as e:
