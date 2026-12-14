@@ -46,7 +46,7 @@ summary = {"state": "starting"}
 class Pace:
     def __init__(self):
         self.next_request = 0.0
-        self.backoff = 30
+        self.backoff = 15
         self.limited = 0
 
     async def wait(self):
@@ -56,7 +56,7 @@ class Pace:
     async def response(self, response):
         if response.status_code != 429:
             if response.is_success:
-                self.backoff = max(30, self.backoff // 2)
+                self.backoff = 15
             return
         self.limited += 1
         value = response.headers.get("Retry-After", "")
@@ -66,7 +66,8 @@ class Pace:
         except (ValueError, TypeError, OverflowError, OSError):
             delay = 0
         delay = max(self.backoff, delay)
-        self.backoff = min(300, self.backoff * 2)
+        # Without a server deadline, keep 27 attempts within the 900s window.
+        self.backoff = min(30, self.backoff * 2)
         self.next_request = time.monotonic() + delay
         logging.warning("TikTok rate limited, pausing watch for %.1fs", delay)
 
@@ -177,7 +178,6 @@ async def run():
         async with httpx.AsyncClient(timeout=10, event_hooks={"response": [pace.response]},
                                      limits=httpx.Limits(max_connections=2),
                                      follow_redirects=False) as client:
-            client.watch_pace = pace
             for number in count(1):
                 started = time.monotonic()
                 counts = Counter()
@@ -186,7 +186,7 @@ async def run():
                 for sub_id, handle in ROSTER.items():
                     outcomes = Counter()
                     try:
-                        await uploads.check(client, sub_id, handle, "observe", outcomes)
+                        await uploads.check(client, sub_id, handle, "observe", outcomes, pace)
                         if outcomes["observed"]:
                             print(json.dumps({"event": "would_notify", "round": number, "handle": handle,
                                               "count": outcomes["observed"]}), flush=True)

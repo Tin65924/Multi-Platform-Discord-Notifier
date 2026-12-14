@@ -28,10 +28,6 @@ VIDEO = re.compile(r"[1-9][0-9]{14,19}")
 
 
 async def page(client, path, script):
-    # Wait outside the page timeout, including for video date requests.
-    pace = getattr(client, "watch_pace", None)
-    if pace is not None:
-        await pace.wait()
     async with asyncio.timeout(12):
         async with client.stream("GET", ROOT + path) as r:
             r.raise_for_status()
@@ -249,10 +245,12 @@ async def latest_public_video(client, handle, expected_owner):
     return max(ids, key=int, default=None)
 
 
-async def check(client, sub_id, handle, mode, counts):
+async def check(client, sub_id, handle, mode, counts, pace=None):
     if not HANDLE.fullmatch(handle):
         counts["invalid_handle"] += 1
         return
+    if pace is not None:
+        await pace.wait()
     now = int(time.time())
     try:
         state = await page(client, "/embed/@" + handle, b"__FRONTITY_CONNECT_STATE__")
@@ -283,6 +281,8 @@ async def check(client, sub_id, handle, mode, counts):
     candidates = changes
     counts["checked"] += 1
     for vid, since in candidates:
+        if pace is not None:
+            await pace.wait()
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
             published = publication(state, handle, owner, vid)

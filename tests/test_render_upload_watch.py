@@ -23,7 +23,7 @@ def test_watch_paces_requests_and_honors_retry_after(monkeypatch):
         for header in ("120", "invalid", "0"):
             await pace.response(watch.httpx.Response(429, headers={"Retry-After": header}))
             await pace.wait()
-        assert waits == [0, 10, 120, 60, 120]
+        assert waits == [0, 10, 120, 30, 30]
         assert pace.limited == 3
 
     monkeypatch.setattr(watch, "time", SimpleNamespace(monotonic=lambda: 100))
