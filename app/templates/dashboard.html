@@ -318,7 +318,7 @@ function fmtTime(iso){ if(!iso) return 'never'; const d = new Date(iso.endsWith(
 // --- creators + platform filter ---
 const PLATFORMS = {
   tiktok: { label: 'TikTok', badge: '#FF0050', title: 'Add TikTok creator',
-    hint: 'Paste a TikTok profile link or @username. Style it after adding.',
+    hint: 'Paste a TikTok profile link or @username. Alerts require Playtopia in the LIVE title or description, or the upload title, caption or hashtags.',
     placeholder: 'https://www.tiktok.com/@username or @username' },
   youtube: { label: 'YouTube', badge: '#FF0000', title: 'Add YouTube creator',
     hint: 'Paste a YouTube channel link or @handle. Checked every sweep, like TikTok.',
@@ -603,10 +603,14 @@ async function previewSub(id) {
 
 // --- force notification ---
 async function forceSub(id) {
-  if (!confirm('Send the live notification now, even if this creator looks offline?')) return;
-  const r = await api('/api/subscriptions/'+id+'/force-notify', {method:'POST'});
-  const t = r.ok ? (await r.json()).msg : await r.text();
-  toast(t, r.ok ? 'ok' : 'err');
+  if (!confirm('Send a LIVE alert now? TikTok requires Playtopia in the current LIVE title or description.')) return;
+  try {
+    const response = await api('/api/subscriptions/'+id+'/force-notify', {method:'POST'});
+    const result = await response.json();
+    toast(response.ok ? result.msg : result.detail, response.ok ? 'ok' : 'err');
+  } catch {
+    toast('Could not confirm delivery. Check the LIVE channel before retrying.', 'err');
+  }
 }
 async function markOffline(id) {
   if (!confirm('Mark this creator as offline? Fixes a stuck LIVE card. Next sweep will re-check fresh.')) return;

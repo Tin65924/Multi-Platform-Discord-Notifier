@@ -82,5 +82,8 @@ def test_force_notification_respects_tiktok_title_gate(monkeypatch):
             with pytest.raises(HTTPException) as exc:
                 await routes.force_notify(1, session=session, user={"username": "admin"})
             assert exc.value.status_code == 409
+            with pytest.raises(HTTPException) as test_exc:
+                await routes.test_webhook(1, session=session, user={"username": "admin"})
+            assert test_exc.value.status_code == 409
         send.assert_not_awaited()
     asyncio.run(run())

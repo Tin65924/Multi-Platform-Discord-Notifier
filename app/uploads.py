@@ -13,6 +13,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .config import get_settings
+from .domain.live_title import upload_eligibility
 from .infrastructure.persistence.database import async_session
 from .infrastructure.persistence.models import GlobalSettings, Subscription, UploadNotice
 from .infrastructure.notify.discord import discord_mention
@@ -95,14 +96,18 @@ def feed(state, handle):
     return owner, ids
 
 
-def publication(state, handle, owner, vid):
+def verified_item(state, handle, owner, vid):
     detail = state["__DEFAULT_SCOPE__"]["webapp.video-detail"]
     item = detail["itemInfo"]["itemStruct"]
     if (detail.get("statusCode", 0) != 0 or item["id"] != vid
             or item["author"]["uniqueId"].lower() != handle
             or str(item["author"]["id"]) != owner or item.get("privateItem") is True):
         raise ValueError("unconfirmed video")
-    return int(item["createTime"])
+    return item
+
+
+class MissingPlaytopia(ValueError):
+    """A verified post has no qualifying Playtopia text."""
 
 
 _UNLOADED = object()
@@ -294,11 +299,17 @@ async def latest_public_video(client, handle, expected_owner):
     if expected_owner and owner != expected_owner:
         raise ValueError("creator identity changed")
     # TikTok video IDs encode creation time in their high 32 bits. This ranking
-    # is for a labeled manual test only; automatic alerts require publication().
+    # is for a labeled manual test only. Verify the selected post before sending.
     now = time.time()
     if any(not 0 < (int(vid) >> 32) <= now for vid in ids):
         raise ValueError("unexpected video ID timestamp")
-    return max(ids, key=int, default=None)
+    if not ids:
+        return None
+    vid = max(ids, key=int)
+    detail = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
+    if upload_eligibility(verified_item(detail, handle, owner, vid)) != "match":
+        raise MissingPlaytopia
+    return vid
 
 
 async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace=None):
@@ -341,13 +352,20 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace
             await pace.wait(1)
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
-            published = publication(state, handle, owner, vid)
-            del state
+            item = verified_item(state, handle, owner, vid)
+            published = int(item["createTime"])
+            eligibility = upload_eligibility(item)
+            del state, item
         except PAGE_ERRORS as exc:
             counts["date_unverified"] += 1
             log.info("upload date unverified sub=%d video=%s error=%s", sub_id, vid, type(exc).__name__)
             continue
         if baseline < published <= now and 0 <= time.time() - published <= MAX_AGE:
+            if eligibility != "match":
+                counts[f"playtopia_{eligibility}"] += 1
+                log.info("upload Playtopia check sub=%d video=%s result=%s", sub_id, vid, eligibility)
+                # Retry missing metadata or caption edits only while still fresh.
+                continue
             log.info("upload fresh sub=%d video=%s published=%d previous_check=%d observed=%d baseline=%d",
                      sub_id, vid, published, since, now, baseline)
             outcome = await notice(client, sub_id, handle, vid, published, mode)

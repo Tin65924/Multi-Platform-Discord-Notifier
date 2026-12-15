@@ -57,7 +57,7 @@ def profile(ids, owner="123"):
 
 def video(vid, at):
     return {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"itemInfo": {"itemStruct": {
-        "id": vid, "author": {"uniqueId": HANDLE, "id": "123"}, "createTime": at,
+        "id": vid, "author": {"uniqueId": HANDLE, "id": "123"}, "createTime": at, "desc": "#Playtopia",
     }}}}}
 
 
@@ -420,19 +420,20 @@ def test_many_creators_do_not_repeat_or_announce_baseline(pilot, monkeypatch):
             row = {"isReady":True,"isError":False,"userInfo":{"privateAccount":False,"uniqueId":handle,"id":str(index+100)},
                    "videoList":[{"id":v,"authorUniqueId":handle,"privateItem":False} for v in ids]}
             return html("__FRONTITY_CONNECT_STATE__",{"source":{"data":{"/embed/@"+handle:row}}})
-        item = {"id":new,"author":{"uniqueId":handle,"id":str(index+100)},"createTime":1050}
+        item = {"id": new, "author": {"uniqueId": handle, "id": str(index+100)}, "createTime": 1050,
+                "desc": "#Playtopia" if index < 50 else "Other game"}
         return html("__UNIVERSAL_DATA_FOR_REHYDRATION__",{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":item}}}})
     async def run():
         async with pilot.begin() as db:
-            db.add_all(u.Subscription(id=i+10,platform="tiktok",tiktok_username=f"c{i}") for i in range(50))
+            db.add_all(u.Subscription(id=i+10,platform="tiktok",tiktok_username=f"c{i}") for i in range(60))
         async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as c:
             for now in [1000,1100,1200]:
                 clock[0]=now
-                for i in range(50):
+                for i in range(60):
                     await u.check(c,i+10,f"c{i}","deliver",Counter())
         assert len(posts) == len(set(posts)) == 50
         async with pilot() as db:
-            assert len((await db.scalars(select(u.UploadNotice))).all()) == 50
+            assert set(await db.scalars(select(u.UploadNotice.handle))) == {f"c{i}" for i in range(50)}
     asyncio.run(run())
 
 
@@ -612,7 +613,7 @@ def test_creator_tracking_preferences(pilot, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["ok", "empty", "blocked", "timeout", "configuration", "upstream"])
+@pytest.mark.parametrize("case", ["ok", "empty", "blocked", "timeout", "configuration", "upstream", "no_match"])
 def test_manual_upload_uses_separate_destination_and_preserves_history(pilot, monkeypatch, case, upload_payload):
     from fastapi import HTTPException
     from unittest.mock import AsyncMock
@@ -623,6 +624,12 @@ def test_manual_upload_uses_separate_destination_and_preserves_history(pilot, mo
         if request.method == "GET":
             if case == "blocked":
                 return httpx.Response(403)
+            if "/video/" in request.url.path:
+                assert request.url.path.endswith("/" + NEW)
+                detail = video(NEW, 100)
+                if case == "no_match":
+                    detail["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]["desc"] = "other"
+                return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", detail)
             # Older pinned video first. Duplicate IDs must not duplicate the send.
             ids = [] if case == "empty" else [OLD, NEW, NEW]
             return html("__FRONTITY_CONNECT_STATE__", profile(ids))
@@ -648,7 +655,7 @@ def test_manual_upload_uses_separate_destination_and_preserves_history(pilot, mo
             else:
                 with pytest.raises(HTTPException) as exc:
                     await call
-                assert exc.value.status_code == (404 if case == "empty" else 502)
+                assert exc.value.status_code == {"empty": 404, "no_match": 409}.get(case, 502)
                 if case == "configuration" and u.settings.RELAY_URL:
                     assert "DISCORD_UPLOAD_WEBHOOK_URL" in exc.value.detail
                 if case == "upstream":
@@ -703,6 +710,53 @@ def test_delayed_embed_after_successful_empty_poll(pilot, monkeypatch):
                 ids[:] = visible
                 await u.check(client, 1, HANDLE, "observe", counts)
         assert counts["observed"] == 1
+        async with pilot() as db:
+            assert (await db.scalars(select(u.UploadNotice.video_id))).all() == [NEW]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"title": "Playing PLAYTOPIA"}, "match"),
+    ({"desc": "#Ｐｌａｙｔｏｐｉａ"}, "match"),
+    ({"contents": [{"desc": "Playtopia!"}]}, "match"),
+    ({"challenges": [{"title": "Playtopia"}]}, "match"),
+    ({"textExtra": [{"hashtagName": "playtopia"}]}, "match"),
+    ({"author": {"signature": "playtopia"}, "music": {"title": "playtopia"}}, "unverified"),
+    ({"desc": "other", "textExtra": [{"userUniqueId": "playtopia"}]}, "no_match"),
+    ({"desc": None, "challenges": [None, 1]}, "unverified"),
+])
+def test_upload_keyword_fields(fields, expected):
+    assert u.upload_eligibility(fields) == expected
+
+
+def test_upload_caption_edit_must_match_while_fresh(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
+    sends = []
+
+    def serve(request):
+        if request.method == "POST":
+            sends.append(request)
+            return httpx.Response(204)
+        if "/embed/" in request.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile([OLD] if clock[0] == 1000 else [NEW, PIN]))
+        vid = request.url.path.split("/")[-1]
+        detail = video(vid, 1050)
+        item = detail["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]
+        item["author"]["signature"] = "Playtopia"
+        if clock[0] < (1400 if vid == NEW else 2000):
+            item["desc"] = None if clock[0] == 1100 else "Other game"
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", detail)
+
+    async def run():
+        counts = Counter()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            for at in (1000, 1100, 1200, 1400, 1700, 2000):
+                clock[0] = at
+                await u.check(client, 1, HANDLE, "deliver", counts)
+                assert len(sends) == int(at >= 1400)
+        assert counts["playtopia_unverified"] == 2
+        assert counts["playtopia_no_match"] >= 2
         async with pilot() as db:
             assert (await db.scalars(select(u.UploadNotice.video_id))).all() == [NEW]
     asyncio.run(run())
