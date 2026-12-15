@@ -36,7 +36,7 @@ def test_prefetched_checkpoint_cost_and_stale_snapshot(pilot):
             assert await u.advance(1, HANDLE, "123", [OLD], 1100, "observe", cached) == []
             assert statements == ["UPDATE"]
             statements.clear()
-            assert await u.advance(1, HANDLE, "123", [OLD, NEW], 1200, "observe", cached) == [(NEW, 1100)]
+            assert await u.advance(1, HANDLE, "123", [OLD, NEW], 1200, "observe", cached) == [(NEW, 1100, 1000)]
             assert statements == ["UPDATE", "SELECT", "UPDATE"]
             async with pilot.begin() as db:
                 sub = await db.get(u.Subscription, 1)
@@ -465,7 +465,7 @@ def test_rebaseline_and_monotonic_checkpoint(pilot):
         change = u.advance
         assert await change(1,HANDLE,"a",[OLD],1000,"observe") is None
         assert await change(1,HANDLE,"a",[NEW],900,"observe") is None
-        assert await change(1,HANDLE,"a",[NEW],1100,"observe") == [(NEW,1000)]
+        assert await change(1,HANDLE,"a",[NEW],1100,"observe") == [(NEW,1000,1000)]
         assert await change(1,HANDLE,"b",[NEW],1200,"observe") is None
         assert await change(1,HANDLE,"b",[OLD],1300,"deliver") is None
         assert await change(1,HANDLE,"b",[PIN],2400,"deliver") is None
@@ -600,7 +600,7 @@ def test_creator_tracking_preferences(pilot, monkeypatch):
             await routes.update_style(1, SubscriptionStyleIn(track_live=False), db, actor)
         assert await repo.snapshot("tiktok") == []
         assert await repo.check_in(1, now) is None
-        assert await u.advance(1, HANDLE, "123", [NEW], 1100, "deliver") == [(NEW, 1000)]
+        assert await u.advance(1, HANDLE, "123", [NEW], 1100, "deliver") == [(NEW, 1000, 1000)]
         async with pilot() as db:
             await routes.update_style(1, SubscriptionStyleIn(track_live=True, track_uploads=False), db, actor)
         assert [c.id for c in await repo.snapshot("tiktok")] == [1]
@@ -676,4 +676,33 @@ def test_tiktok_backoff_is_separate_from_discord(monkeypatch):
             request = httpx.Request("GET", "https://" + host)
             await pace.response(httpx.Response(429, request=request, headers={"Retry-After": header}))
             assert pace.next_start == expected
+    asyncio.run(run())
+
+
+def test_delayed_embed_after_successful_empty_poll(pilot, monkeypatch):
+    # Real gap: published 96s before the previous check, seen 407s after posting.
+    clock = [1797261515]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0]))
+    ids = [OLD]
+    dates = {NEW: 1797261719, PIN: clock[0], OLD: 100}
+
+    def serve(req):
+        assert req.method == "GET"
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile(ids))
+        vid = req.url.path.split("/")[-1]
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", video(vid, dates[vid]))
+
+    async def run():
+        counts = Counter()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            for at, visible in [(1797261515, [OLD]), (1797261815, [OLD]),
+                                (1797262126, [NEW, PIN, OLD]), (1797262326, [OLD]),
+                                (1797262426, [PIN, NEW, OLD])]:
+                clock[0] = at
+                ids[:] = visible
+                await u.check(client, 1, HANDLE, "observe", counts)
+        assert counts["observed"] == 1
+        async with pilot() as db:
+            assert (await db.scalars(select(u.UploadNotice.video_id))).all() == [NEW]
     asyncio.run(run())
