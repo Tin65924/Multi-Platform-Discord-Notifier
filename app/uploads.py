@@ -88,6 +88,11 @@ async def advance(sub_id, handle, owner, ids, now, mode):
             return None
         continuing = (prior.get("handle") == handle and prior.get("owner") == owner
                       and prior.get("mode") == mode and 0 < now - prior.get("at", 0) <= MAX_AGE)
+        # An embed can still show the old feed after a new video is published.
+        # Keep the start of continuous coverage across successful polls.
+        baseline = prior.get("baseline", prior["at"]) if continuing else now
+        if type(baseline) is not int or not 0 < baseline <= now:
+            baseline = now
         pending = {}
         if continuing:
             pending = {vid: since for vid, since in prior.get("pending", {}).items()
@@ -97,14 +102,15 @@ async def advance(sub_id, handle, owner, ids, now, mode):
                     pending.setdefault(vid, prior["at"])
         # A bounded backlog keeps long-running failures from growing without limit.
         pending = dict(sorted(pending.items(), key=lambda item: item[1], reverse=True)[:100])
-        checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode, pending=pending)
+        checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode, pending=pending,
+                          baseline=baseline)
         result = await db.execute(update(Subscription).where(
             *identity, Subscription.upload_checkpoint == old
         ).values(upload_checkpoint=json.dumps(checkpoint)))
         await db.commit()
         if result.rowcount != 1 or not continuing:
             return None
-        return list(pending.items())
+        return [(vid, since, min(baseline, since)) for vid, since in pending.items()]
 
 
 async def discard_pending(sub_id, handle, owner, mode, vid, since):
@@ -280,7 +286,7 @@ async def check(client, sub_id, handle, mode, counts, pace=None):
         return
     candidates = changes
     counts["checked"] += 1
-    for vid, since in candidates:
+    for vid, since, baseline in candidates:
         if pace is not None:
             await pace.wait()
         try:
@@ -290,7 +296,9 @@ async def check(client, sub_id, handle, mode, counts, pace=None):
             counts["date_unverified"] += 1
             log.info("upload date unverified sub=%d video=%s error=%s", sub_id, vid, type(exc).__name__)
             continue
-        if since < published <= now:
+        if baseline < published <= now and 0 <= time.time() - published <= MAX_AGE:
+            log.info("upload fresh sub=%d video=%s published=%d previous_check=%d observed=%d baseline=%d",
+                     sub_id, vid, published, since, now, baseline)
             outcome = await notice(client, sub_id, handle, vid, published, mode)
             if outcome.startswith("retry:") or outcome in ("rate_limited", "in_flight", "deferred"):
                 counts["delivery_deferred" if outcome == "deferred" else "rate_limited"] += 1
