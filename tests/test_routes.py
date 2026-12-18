@@ -1,6 +1,26 @@
 """Phase 3: API surface inventory — the split must not add, drop or move any route."""
 from fastapi import FastAPI
 
+
+def test_health_distinguishes_stopped_workers_from_disabled_uploads(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app import main
+
+    running = SimpleNamespace(done=lambda: False)
+    stopped = SimpleNamespace(done=lambda: True)
+    for mode, live, uploads, expected in [
+        ("off", running, None, "ok"), ("observe", running, stopped, "degraded"),
+        ("deliver", running, None, "degraded"), ("deliver", running, running, "ok"),
+        ("deliver", stopped, running, "degraded"), ("off", None, None, "degraded"),
+    ]:
+        monkeypatch.setattr(main.settings, "TIKTOK_UPLOAD_MODE", mode)
+        monkeypatch.setattr(main, "poll_task", live)
+        monkeypatch.setattr(main, "upload_task", uploads)
+        assert asyncio.run(main.health()) == {"status": expected, "poller_running": live is running,
+                                              "uploads_running": uploads is running}
+
+
 EXPECTED = {
     ("POST", "/api/login"), ("POST", "/api/logout"),
     ("GET", "/api/me"), ("POST", "/api/me/password"),

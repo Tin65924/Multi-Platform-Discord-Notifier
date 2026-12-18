@@ -74,7 +74,7 @@ def _profile_http() -> httpx.AsyncClient:
             },
             follow_redirects=True,
             timeout=15,
-            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
+            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=30),
         )
     return _profile_client
 
@@ -91,7 +91,9 @@ async def _profile_user(clean: str) -> dict:
     match = _PROFILE_RE.search(data)
     if not match:
         return {}
-    return json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+    state = match.group(1)
+    del match, data
+    return json.loads(state)["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
 
 
 async def fetch_tiktok_profile(handle: str) -> dict | None:
@@ -257,7 +259,7 @@ class TikTokChecker:
             if client is None:
                 client = TikTokWebClient(httpx_kwargs={
                     "timeout": 12,
-                    "limits": httpx.Limits(max_connections=1, max_keepalive_connections=1),
+                    "limits": httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=30),
                 })
                 self._clients[slot] = client
             # Refresh auth in the exclusively leased slot. A cancelled first

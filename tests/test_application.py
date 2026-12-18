@@ -110,14 +110,15 @@ class FakeRepo:
                         first_not_found_at=c.first_not_found_at)
                 for c in self.cards.values() if c.platform == platform]
 
-    async def stamp_inconclusive(self, sub_id, handle, at):
-        self.calls.append(("stamp_inconclusive", sub_id))
-        card = self.by_id.get(sub_id)
-        return card is not None and card.handle == handle
+    async def stamp_inconclusive_batch(self, rows):
+        self.calls.extend(("stamp_inconclusive", r.sub_id) for r in rows)
+        return {r.sub_id for r in rows if r.sub_id in self.by_id
+                and self.by_id[r.sub_id].handle == r.handle}
 
-    async def check_in(self, sub_id, at):
+    async def check_in(self, sub_id, platform, handle, at):
         self.calls.append(("check_in", sub_id))
-        return self.by_id.get(sub_id)
+        card = self.by_id.get(sub_id)
+        return card if card and card.platform == platform and card.handle == handle else None
 
     async def mark_not_found(self, sub_id, at):
         self.calls.append(("mark_not_found", sub_id))
@@ -128,9 +129,13 @@ class FakeRepo:
         self.calls.append(("clear_not_found", sub_id))
         self._mut(sub_id, first_not_found_at=None)
 
-    async def mark_offline(self, sub_id, at):
+    async def mark_offline(self, sub_id, platform, handle, at):
+        card = self.by_id.get(sub_id)
+        if not card or card.handle != handle or card.platform != platform:
+            return False
         self.calls.append(("mark_offline", sub_id))
-        self._mut(sub_id, is_live=False)
+        self._mut(sub_id, is_live=False, first_not_found_at=None)
+        return True
 
     async def mark_seen_live(self, sub_id, platform, handle, room_id, at):
         self.calls.append(("mark_seen_live", sub_id))
@@ -353,9 +358,11 @@ def test_cooldown_skips_send():
 
 def test_already_notified_session_skips_send():
     repo = FakeRepo([_card(1, "a")])
+    profiles = FakeProfiles()
     out, repo, sink, notifier, sessions = _run(
         repo, FakeChecker({"a": CheckResult(CheckOutcome.LIVE, "a", "roomX")}),
-        sessions=FakeSessions(notified_rooms={"roomX"}))
+        sessions=FakeSessions(notified_rooms={"roomX"}), profiles=profiles)
+    assert profiles.fetched == []
     assert (out["checked"], out["notified"]) == (1, 0)
     assert notifier.sent == []
     assert sink.rows[0].detail == "already notified this room"
@@ -372,7 +379,7 @@ def test_not_found_tracks_and_clears_on_clean_read():
     checker.results["a"] = CheckResult(CheckOutcome.OFFLINE, "a")
     out, repo, sink, notifier, sessions = _run(repo, checker)
     assert repo.by_id[1].first_not_found_at is None
-    assert ("clear_not_found", 1) in repo.calls
+    assert ("mark_offline", 1) in repo.calls and ("clear_not_found", 1) not in repo.calls
 
 
 def test_inconclusive_keeps_state():
@@ -381,6 +388,7 @@ def test_inconclusive_keeps_state():
         repo, FakeChecker({"a": CheckResult(CheckOutcome.INCONCLUSIVE, "a",
                                             reason="check_failed")}))
     assert repo.by_id[1].is_live is True  # untouched
+    assert out["inconclusive"] == 1
     assert ("stamp_inconclusive", 1) in repo.calls and ("check_in", 1) not in repo.calls
     assert notifier.sent == []
     assert sink.rows[0].is_live is None and sink.rows[0].error == "check_failed"
@@ -414,9 +422,11 @@ def test_sort_recent_live_first_and_order_returned():
 
 def test_paused_notifications_mark_live_without_send():
     repo = FakeRepo([_card(1, "a")])
+    profiles = FakeProfiles()
     out, repo, sink, notifier, sessions = _run(
         repo, FakeChecker({"a": CheckResult(CheckOutcome.LIVE, "a", "room1")}),
-        notify_on=False)
+        notify_on=False, profiles=profiles)
+    assert profiles.fetched == []
     assert (out["checked"], out["notified"]) == (1, 0)
     assert repo.by_id[1].is_live is True  # card still flips live
     assert notifier.sent == []

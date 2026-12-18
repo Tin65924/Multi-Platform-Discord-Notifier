@@ -93,7 +93,8 @@ async def _run_sweep(platform: str, cache_prefix: str, checker, profiles,
     if platform == "tiktok":
         # Expose order for schedule ETA (next sweep = _next_sweep_at + index*PER_CHECK_SLEEP)
         sched_state.set_last_sweep_order(out["order"])
-    result = {"checked": out["checked"], "notified": out["notified"]}
+    result = {"checked": out["checked"], "notified": out["notified"],
+              "inconclusive": out["inconclusive"]}
     if extra:
         result.update(extra)
     return result

@@ -94,7 +94,8 @@ async def poll_loop():
                     f"notified={result['notified']}+{yt['notified']}+{kk['notified']} "
                     f"rss={peak}MiB cur={cur}MB "
                     f"checks_ms={round((checks_done - started) * 1000)} "
-                    f"maintenance_ms={round((maintenance_done - checks_done) * 1000)}"
+                    f"maintenance_ms={round((maintenance_done - checks_done) * 1000)} "
+                    f"inconclusive={result.get('inconclusive', 0)}+{yt.get('inconclusive', 0)}+{kk.get('inconclusive', 0)}"
                 )
                 if should_recycle(peak, cur):
                     logger.warning(f"memory ceiling hit (peak {peak}MiB cur {cur}MB) — recycling process")

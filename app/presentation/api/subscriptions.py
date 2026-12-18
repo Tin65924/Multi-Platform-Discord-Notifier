@@ -31,8 +31,16 @@ router = APIRouter()
 
 @router.get("/subscriptions")
 async def list_subs(session: AsyncSession = Depends(get_session), user=Depends(require_admin)):
-    result = await session.execute(select(Subscription).order_by(Subscription.platform, Subscription.tiktok_username))
-    subs = result.scalars().all()
+    # Dashboard polling never needs the upload checkpoint or profile identifiers.
+    result = await session.execute(select(
+        Subscription.id, Subscription.platform, Subscription.tiktok_username, Subscription.label,
+        Subscription.is_live, Subscription.author_name, Subscription.discord_username,
+        Subscription.discord_user_id, Subscription.image_url, Subscription.image_mime,
+        Subscription.avatar_url, Subscription.color, Subscription.last_checked_at,
+        Subscription.last_notified_at, Subscription.enabled, Subscription.track_live,
+        Subscription.track_uploads,
+    ).order_by(Subscription.platform, Subscription.tiktok_username))
+    subs = result.all()
     return [
         {
             "id": s.id,

@@ -34,6 +34,30 @@ class TikTokPace:
     def __init__(self):
         self.next_start = 0.0
         self.backoff = 15
+        self.limited = 0
+        self.bad_requests = {}
+
+    def eligible(self, creator, now):
+        # Only repeated HTTP 400s qualify. Allow at most one skipped round,
+        # never penalize a replacement account or a pending date/retry.
+        sub_id, handle, checkpoint = creator
+        key = (sub_id, handle)
+        failures, skip_until = self.bad_requests.get(key, (0, 0))
+        if failures < 3 or now >= skip_until:
+            return True
+        prior = json.loads(checkpoint) if checkpoint else {}
+        if prior.get("pending"):
+            return True
+        self.bad_requests[key] = (2, 0)  # one skipped round per failed attempt
+        return False
+
+    def feed_result(self, sub_id, handle, reason):
+        key = (sub_id, handle)
+        if reason == "http_400":
+            failures = self.bad_requests.get(key, (0, 0))[0]
+            self.bad_requests[key] = (min(3, failures + 1), time.monotonic() + PERIOD * 1.5)
+        else:
+            self.bad_requests.pop(key, None)
 
     async def wait(self, interval):
         delay = self.next_start - time.monotonic()
@@ -48,6 +72,7 @@ class TikTokPace:
             if response.is_success:
                 self.backoff = 15
             return
+        self.limited += 1
         value = response.headers.get("Retry-After", "")
         try:
             seconds = int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
@@ -72,7 +97,9 @@ async def page(client, path, script):
     match = re.search(rb'<script\b[^>]*\bid="' + script + rb'"[^>]*>(.*?)</script>', data, re.S)
     if not match:
         raise ValueError("missing page state")
-    return json.loads(match[1])
+    raw = match[1]
+    del match, data
+    return json.loads(raw)
 
 
 def feed(state, handle):
@@ -138,16 +165,24 @@ async def advance(sub_id, handle, owner, ids, now, mode, old=_UNLOADED):
             if type(baseline) is not int or not 0 < baseline <= now:
                 baseline = now
             pending = {}
+            recent = []
             if continuing:
                 pending = {vid: since for vid, since in prior.get("pending", {}).items()
-                           if VIDEO.fullmatch(vid) and isinstance(since, int) and 0 < now - since <= MAX_AGE}
+                           if VIDEO.fullmatch(vid) and type(since) is int and 0 < now - since <= MAX_AGE}
+                # Embed results can rotate pinned videos out and back in.
+                # Keep only historical IDs, never skip an unresolved candidate.
+                known = dict.fromkeys(prior.get("ids", []) + prior.get("recent", []))
+                visible = set(ids)
+                recent = [vid for vid in known if vid not in visible][:80]
                 for vid in ids:
-                    if vid not in prior.get("ids", []):
+                    if vid not in known:
                         pending.setdefault(vid, prior["at"])
             # A bounded backlog keeps long-running failures from growing without limit.
             pending = dict(sorted(pending.items(), key=lambda item: item[1], reverse=True)[:100])
             checkpoint = dict(handle=handle, owner=owner, ids=ids, at=now, mode=mode, pending=pending,
                               baseline=baseline)
+            if recent:
+                checkpoint["recent"] = recent
             result = await db.execute(update(Subscription).where(
                 *identity, Subscription.upload_checkpoint == old
             ).values(upload_checkpoint=json.dumps(checkpoint)))
@@ -339,7 +374,11 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace
         else:
             reason = "invalid_feed"
         log.info("upload feed unverified sub=%d handle=%s reason=%s", sub_id, handle, reason)
+        if pace is not None:
+            pace.feed_result(sub_id, handle, reason)
         return
+    if pace is not None:
+        pace.feed_result(sub_id, handle, None)
     changes = await advance(sub_id, handle, owner, ids, now, mode, checkpoint)
     if changes is None:
         counts["baseline_or_skipped"] += 1
@@ -350,6 +389,10 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace
     for vid, since, baseline in candidates:
         if pace is not None:
             await pace.wait(1)
+            if time.time() - since > MAX_AGE:
+                counts["expired_during_wait"] += 1
+                resolved.append((vid, since))
+                continue
         try:
             state = await page(client, f"/@{handle}/video/{vid}?lang=en", b"__UNIVERSAL_DATA_FOR_REHYDRATION__")
             item = verified_item(state, handle, owner, vid)
@@ -359,6 +402,10 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace
         except PAGE_ERRORS as exc:
             counts["date_unverified"] += 1
             log.info("upload date unverified sub=%d video=%s error=%s", sub_id, vid, type(exc).__name__)
+            # Keep the rest pending rather than burning consecutive cooldowns
+            # on one creator before the rest of the roster can be checked.
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                break
             continue
         if baseline < published <= now and 0 <= time.time() - published <= MAX_AGE:
             if eligibility != "match":
@@ -388,10 +435,11 @@ async def check(client, sub_id, handle, mode, counts, checkpoint=_UNLOADED, pace
 async def upload_loop():
     previous_roster = None
     pace = TikTokPace()
-    async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=2),
+    async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=2, keepalive_expiry=30),
                                  event_hooks={"response": [pace.response]}, follow_redirects=False) as client:
         while True:
             started = time.monotonic()
+            before = pace.limited
             counts = Counter()
             try:
                 async with async_session() as db:
@@ -402,19 +450,25 @@ async def upload_loop():
                                 .order_by(Subscription.id))).all()
                 roster = tuple((sub_id, handle) for sub_id, handle, _ in creators)
                 if roster != previous_roster:
+                    for key in pace.bad_requests.keys() - set(roster):
+                        pace.bad_requests.pop(key)
                     log.info("TikTok upload roster eligible=%d creators=%s", len(roster),
                              ",".join(f"{sub_id}:@{handle}" for sub_id, handle in roster))
                     previous_roster = roster
                 interval = min(10, PERIOD / (len(creators) + 3))
                 for sub_id, handle, checkpoint in creators:
-                    await pace.wait(interval)
                     try:
+                        if not pace.eligible((sub_id, handle, checkpoint), time.monotonic()):
+                            counts["bad_request_cooldown"] += 1
+                            continue
+                        await pace.wait(interval)
                         await check(client, sub_id, handle, settings.TIKTOK_UPLOAD_MODE, counts, checkpoint, pace)
                     except Exception as exc:
                         counts["check_exception"] += 1
                         log.warning("upload check failed sub=%d error=%s", sub_id, type(exc).__name__)
-                log.info("TikTok uploads mode=%s eligible=%d results=%s sweep_ms=%d", settings.TIKTOK_UPLOAD_MODE,
-                         len(creators), dict(counts), round((time.monotonic() - started) * 1000))
+                log.info("TikTok uploads mode=%s eligible=%d results=%s sweep_ms=%d tiktok_429=%d",
+                         settings.TIKTOK_UPLOAD_MODE, len(creators), dict(counts),
+                         round((time.monotonic() - started) * 1000), pace.limited - before)
             except Exception as exc:
                 log.warning("upload sweep unavailable: %s", type(exc).__name__)
             await asyncio.sleep(max(1, PERIOD - (time.monotonic() - started)))

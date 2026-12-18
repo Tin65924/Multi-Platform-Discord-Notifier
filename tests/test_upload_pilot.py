@@ -600,11 +600,13 @@ def test_creator_tracking_preferences(pilot, monkeypatch):
         async with pilot() as db:
             await routes.update_style(1, SubscriptionStyleIn(track_live=False), db, actor)
         assert await repo.snapshot("tiktok") == []
-        assert await repo.check_in(1, now) is None
+        assert await repo.check_in(1, "tiktok", HANDLE, now) is None
         assert await u.advance(1, HANDLE, "123", [NEW], 1100, "deliver") == [(NEW, 1000, 1000)]
         async with pilot() as db:
             await routes.update_style(1, SubscriptionStyleIn(track_live=True, track_uploads=False), db, actor)
         assert [c.id for c in await repo.snapshot("tiktok")] == [1]
+        assert await repo.check_in(1, "tiktok", "previous", now) is None
+        assert await repo.check_in(1, "kick", HANDLE, now) is None
         assert await u.advance(1, HANDLE, "123", [PIN], 1200, "deliver") is None
         assert await u.notice(None, 1, HANDLE, PIN, 1200, "deliver") == "removed"
         async with pilot() as db:
@@ -683,6 +685,98 @@ def test_tiktok_backoff_is_separate_from_discord(monkeypatch):
             request = httpx.Request("GET", "https://" + host)
             await pace.response(httpx.Response(429, request=request, headers={"Retry-After": header}))
             assert pace.next_start == expected
+    asyncio.run(run())
+
+
+def test_bad_request_backoff_is_scoped_and_never_skips_pending(monkeypatch):
+    monkeypatch.setattr(u, "time", SimpleNamespace(monotonic=lambda: 100))
+    pace = u.TikTokPace()
+    row = (1, HANDLE, None)
+    for _ in range(3):
+        assert pace.eligible(row, 100)
+        pace.feed_result(1, HANDLE, "http_400")
+    assert pace.eligible((1, "renamed", None), 400)
+    assert pace.eligible((2, HANDLE, None), 400)
+    assert pace.eligible((1, HANDLE, json.dumps({"pending": {NEW: 100}})), 400)
+    assert not pace.eligible(row, 400)
+    assert pace.eligible(row, 401)
+    pace.feed_result(1, HANDLE, "http_400")
+    assert pace.eligible(row, 700)
+    pace.feed_result(1, HANDLE, None)
+    assert not pace.bad_requests
+    for reason in ("http_400", "http_400", "http_500", "http_400", "http_429"):
+        pace.feed_result(1, HANDLE, reason)
+        assert pace.eligible(row, 400)
+
+
+def test_detail_rate_limit_preserves_pending_and_rotating_pins(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0]))
+    ids, details, posts = [OLD], [], []
+    pace = u.TikTokPace()
+    counts = Counter()
+
+    async def sleep(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(u, "asyncio", SimpleNamespace(sleep=sleep, timeout=asyncio.timeout))
+
+    def transport(req):
+        if req.method == "POST":
+            posts.append(json.loads(req.content))
+            return httpx.Response(200)
+        if "/embed/" in req.url.path:
+            return html("__FRONTITY_CONNECT_STATE__", profile(ids))
+        vid = req.url.path.split("/")[-1]
+        details.append(vid)
+        if len(details) == 1:
+            return httpx.Response(429, headers={"Retry-After": "45"})
+        return html("__UNIVERSAL_DATA_FOR_REHYDRATION__", video(vid, 1050 if vid == NEW else 900))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport),
+                                     event_hooks={"response": [pace.response]}) as client:
+            for ts, visible in [(1000, [OLD]), (1100, [NEW, PIN, OLD]), (1400, [OLD]),
+                                (1500, [NEW, PIN, OLD]), (1600, [PIN, NEW])]:
+                ids[:] = visible
+                clock[0] = ts
+                await pace.wait(5)
+                await u.check(client, 1, HANDLE, "deliver", counts, pace=pace)
+                if ts == 1100:
+                    assert details == [NEW] and not posts
+                    assert pace.next_start == 1150 and pace.limited == 1
+        assert details == [NEW, NEW, PIN]
+        assert len(posts) == 1 and NEW in posts[0]["content"]
+        assert counts["sent"] == counts["outside_window"] == counts["date_unverified"] == 1
+    asyncio.run(run())
+
+
+def test_candidate_expiring_in_cooldown_skips_detail_and_delivery(pilot, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(u, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0]))
+    counts = Counter()
+    pace = u.TikTokPace()
+
+    async def sleep(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(u, "asyncio", SimpleNamespace(sleep=sleep, timeout=asyncio.timeout))
+
+    def transport(req):
+        assert "/embed/" in req.url.path and req.method == "GET"
+        return html("__FRONTITY_CONNECT_STATE__", profile([NEW, OLD]))
+
+    async def run():
+        await u.advance(1, HANDLE, "123", [OLD], 1000, "deliver")
+        clock[0] = 1100
+        pace.next_start = 1000 + u.MAX_AGE + 1
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            await u.check(client, 1, HANDLE, "deliver", counts, pace=pace)
+        assert counts["expired_during_wait"] == 1
+        async with pilot() as db:
+            checkpoint = json.loads(await db.scalar(select(u.Subscription.upload_checkpoint)))
+            assert checkpoint["pending"] == {}
+            assert await db.scalar(select(u.UploadNotice)) is None
     asyncio.run(run())
 
 

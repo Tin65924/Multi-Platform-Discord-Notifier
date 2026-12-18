@@ -108,10 +108,9 @@ if _is_pg:
     # Fail fast on hung connects (Neon cold starts) instead of hanging 60s+.
     _engine_kw.setdefault("connect_args", {}).update({"timeout": 20})
 
-logger.info(f"db dialect: {DB_URL.split(':')[0] if ':' in DB_URL else 'unknown'} "
-            f"pool={'null' if _is_neon else 'sized'} ssl={_ssl_mode or 'off'}")
-
 engine = create_async_engine(DB_URL, **_engine_kw)
+logger.info("db dialect=%s pool=%s ssl=%s", engine.dialect.name, type(engine.pool).__name__,
+            _ssl_mode or "off")
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
@@ -316,11 +315,7 @@ async def init_db():
                     logger.warning(f"pg migrate skipped: {stmt[:60]} err={type(e).__name__}")
         else:
             await _migrate_sqlite(conn)
-    logger.info("db initialized")
-    logger.info(
-        f"env MALLOC_MMAP_THRESHOLD_={os.environ.get('MALLOC_MMAP_THRESHOLD_')} "
-        f"pool={type(engine.pool).__name__}"
-    )
+    logger.info("db initialized MALLOC_MMAP_THRESHOLD_=%s", os.environ.get("MALLOC_MMAP_THRESHOLD_"))
 
     # One-time normalization: stock message templates from earlier formats
     # move to the current one ("{discord} is LIVE!"). Only rows still on an

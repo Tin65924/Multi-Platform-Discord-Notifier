@@ -25,9 +25,13 @@ async def get_schedule(session: AsyncSession = Depends(get_session), user=Depend
     state = get_schedule_state()
     # Rebuild the poller's sort order so ETA matches reality.
     result = await session.execute(
-        select(Subscription).where(Subscription.enabled.is_(True), Subscription.track_live.is_(True)).order_by(Subscription.id)  # noqa
+        select(Subscription.id, Subscription.platform, Subscription.tiktok_username,
+               Subscription.label, Subscription.author_name, Subscription.is_live,
+               Subscription.last_live_at, Subscription.last_checked_at)
+        .where(Subscription.enabled.is_(True), Subscription.track_live.is_(True))
+        .order_by(Subscription.id)
     )
-    subs = result.scalars().all()
+    subs = result.all()
     # Same sort as the generic sweep: active (recent last_live_at) first
     def _key(s):
         v = s.last_live_at
