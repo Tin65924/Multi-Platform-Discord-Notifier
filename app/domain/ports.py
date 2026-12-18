@@ -42,17 +42,19 @@ class Clock(Protocol):
 class SubscriptionRepo(Protocol):
     """Creator reads/writes for one sweep. No sessions leak out.
 
-    Session economy mirrors the legacy poller: one short session per method.
-    Methods that also touch LiveSession rows (note_not_found, mark_offline,
-    mark_seen_live, record_live) do so in the SAME session, exactly like the
-    legacy per-creator session did — so per-creator session counts are unchanged.
+    Inconclusive timestamps are batched. Session changes and creator state
+    changes for a confirmed offline result share a transaction.
     """
     async def snapshot(self, platform: str) -> list[Creator]:
         """All enabled creators on a platform (one short read)."""
         ...
 
-    async def check_in(self, sub_id: int, at: datetime) -> CreatorCard | None:
-        """Stamp last_checked_at and return the full card. None = removed mid-sweep."""
+    async def stamp_inconclusive_batch(self, rows: list[SweepRecord]) -> set[int]:
+        """Stamp one platform's checked handles and return the IDs still tracked."""
+        ...
+
+    async def check_in(self, sub_id: int, platform: str, handle: str, at: datetime) -> CreatorCard | None:
+        """Return the card only if the original account is still tracked and current."""
         ...
 
     async def mark_not_found(self, sub_id: int, at: datetime) -> None:
@@ -62,8 +64,8 @@ class SubscriptionRepo(Protocol):
     async def clear_not_found(self, sub_id: int) -> None:
         ...
 
-    async def mark_offline(self, sub_id: int, at: datetime) -> None:
-        """is_live=False and close open sessions."""
+    async def mark_offline(self, sub_id: int, platform: str, handle: str, at: datetime) -> bool:
+        """Stamp and close only if the checked subscription is still tracked."""
         ...
 
     async def mark_seen_live(self, sub_id: int, platform: str, handle: str,

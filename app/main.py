@@ -32,6 +32,7 @@ setup_logging(settings.LOG_LEVEL)
 logger = logging.getLogger(__name__)
 
 poll_task: asyncio.Task | None = None
+upload_task: asyncio.Task | None = None
 
 
 async def _warm_cookies():
@@ -46,7 +47,7 @@ async def _warm_cookies():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global poll_task
+    global poll_task, upload_task
     warm_task = None
     upload_task = None
     try:
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         poll_task = None
+        upload_task = None
         results = await asyncio.gather(
             tiktok_checker.aclose(), close_profile_client(),
             youtube_checker.aclose(), engine.dispose(), return_exceptions=True,
@@ -90,7 +92,10 @@ for _r in (auth_router, admins_router, subscriptions_router, logs_router,
 @app.get("/health")
 async def health():
     ready = poll_task is not None and not poll_task.done()
-    return {"status": "ok", "poller_running": ready}
+    uploads_running = upload_task is not None and not upload_task.done()
+    healthy = ready and (settings.TIKTOK_UPLOAD_MODE == "off" or uploads_running)
+    return {"status": "ok" if healthy else "degraded", "poller_running": ready,
+            "uploads_running": uploads_running}
 
 
 @app.get("/login", response_class=HTMLResponse)

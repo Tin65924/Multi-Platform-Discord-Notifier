@@ -5,7 +5,7 @@ send_webhook); everything else — adapters, sweep, sessions, bulk log flush —
 runs for real against a throwaway sqlite file.
 """
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -42,6 +42,90 @@ def db(monkeypatch):
             await s.execute(delete(Subscription))
             await s.commit()
     asyncio.run(_teardown())
+
+
+def test_batch_stamp_preserves_times_and_ignores_stale_checks(db):
+    from sqlalchemy import event, select
+    from app.domain.entities import SweepRecord
+    from app.infrastructure.persistence.database import async_session, engine
+    from app.infrastructure.persistence.models import Subscription
+    from app.infrastructure.persistence.repos import SubscriptionRepo
+
+    async def run():
+        now = datetime.now(UTC)
+        async with async_session.begin() as session:
+            subs = [Subscription(platform="tiktok", tiktok_username=f"batch{i}", is_live=True)
+                    for i in range(105)]
+            session.add_all(subs)
+            await session.flush()
+            records = [SweepRecord("tiktok", sub.tiktok_username, sub.id, None, "check_failed",
+                                   False, None, None, 1, now + timedelta(seconds=i))
+                       for i, sub in enumerate(subs)]
+            subs[0].enabled = False
+            subs[1].tiktok_username = "renamed"
+            subs[2].track_live = False
+            subs[3].last_checked_at = now + timedelta(days=1)
+            subs[4].platform = "kick"
+        statements = []
+        def record(conn, cursor, statement, *args):
+            statements.append(statement.split()[0].upper())
+        event.listen(engine.sync_engine, "before_cursor_execute", record)
+        try:
+            stamped = await SubscriptionRepo().stamp_inconclusive_batch(records)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", record)
+        assert statements == ["UPDATE", "UPDATE"]
+        assert stamped == {r.sub_id for r in records[5:]}
+        async with async_session() as session:
+            actual = (await session.scalars(select(Subscription).order_by(Subscription.id))).all()
+            assert all(s.is_live for s in actual)
+            assert all(actual[i].last_checked_at is None for i in (0, 1, 2, 4))
+            assert actual[3].last_checked_at.replace(tzinfo=UTC) == now + timedelta(days=1)
+            for sub, row in zip(actual[5:], records[5:]):
+                assert sub.last_checked_at.replace(tzinfo=UTC) == row.created_at
+    asyncio.run(run())
+
+
+def test_offline_closes_open_session_in_two_writes_and_rejects_stale_checks(db):
+    from sqlalchemy import event
+    from app.infrastructure.persistence.database import async_session, engine
+    from app.infrastructure.persistence.models import LiveSession, Subscription
+    from app.infrastructure.persistence.repos import SubscriptionRepo
+
+    async def run():
+        now = datetime.now(UTC)
+        async with async_session.begin() as session:
+            sub = Subscription(tiktok_username="offline", platform="tiktok", is_live=True,
+                               last_checked_at=now, first_not_found_at=now)
+            session.add(sub)
+            await session.flush()
+            sid = sub.id
+            live = LiveSession(subscription_id=sid, handle="offline", started_at=now)
+            session.add(live)
+            await session.flush()
+            live_id = live.id
+        repo = SubscriptionRepo()
+        assert not await repo.mark_offline(sid, "tiktok", "old", now)
+        assert not await repo.mark_offline(sid, "kick", "offline", now)
+        assert not await repo.mark_offline(sid, "tiktok", "offline", now - timedelta(seconds=1))
+        statements = []
+        def record(conn, cursor, statement, *args):
+            statements.append(statement.split()[0].upper())
+        event.listen(engine.sync_engine, "before_cursor_execute", record)
+        end = now + timedelta(seconds=60)
+        try:
+            assert await repo.mark_offline(sid, "tiktok", "offline", end)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", record)
+        assert statements == ["UPDATE", "UPDATE"]
+        async with async_session.begin() as session:
+            sub = await session.get(Subscription, sid)
+            assert not sub.is_live and sub.first_not_found_at is None
+            assert sub.last_checked_at.replace(tzinfo=UTC) == end
+            live = await session.get(LiveSession, live_id)
+            assert live.ended_at.replace(tzinfo=UTC) == end
+            await session.delete(live)
+    asyncio.run(run())
 
 
 def _add_sub(handle):
@@ -107,6 +191,55 @@ def _logs(handle):
                                 .order_by(SweepLog.id))
             return [(x.is_live, x.error, x.notified, x.detail) for x in r.scalars().all()]
     return asyncio.run(_go())
+
+
+def test_cycle_reads_global_settings_once(db):
+    from sqlalchemy import event
+    from app import poller
+    from app.infrastructure.persistence.database import engine
+
+    reads = []
+
+    def capture(conn, cursor, sql, *args):
+        if "FROM global_settings" in sql:
+            reads.append(sql)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        result = asyncio.run(poller.poll_cycle())
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+    assert [platform["checked"] for platform in result] == [0, 0, 0]
+    assert len(reads) == 1
+
+
+def test_inconclusive_stamp_uses_one_write_and_rejects_stale_handles(db):
+    from sqlalchemy import event, select
+    from app.infrastructure.persistence.database import async_session, engine
+    from app.infrastructure.persistence.models import Subscription
+    from app.infrastructure.persistence.repos import SubscriptionRepo
+
+    _add_sub("creator")
+    writes = []
+
+    def capture(conn, cursor, sql, *args):
+        writes.append(sql.upper())
+
+    async def run():
+        async with async_session() as session:
+            sub_id = await session.scalar(select(Subscription.id))
+        repo = SubscriptionRepo()
+        now = datetime.now(UTC)
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            assert not await repo.stamp_inconclusive(sub_id, "previous_handle", now)
+            assert await repo.stamp_inconclusive(sub_id, "creator", now)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
+        assert len(writes) == 2
+        assert all(sql.startswith("UPDATE") and "RETURNING" not in sql for sql in writes)
+    asyncio.run(run())
+    assert _sub("creator")["checked"] is not None
 
 
 def test_offline_sweep_end_to_end(db, monkeypatch):

@@ -7,7 +7,7 @@ matches the legacy poller: one short session per method.
 import logging
 from datetime import datetime
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import case, or_, select, tuple_, update
 from sqlalchemy.orm import load_only
 
 from ...domain.entities import Creator, CreatorCard, SessionState, SweepRecord, WebhookTarget
@@ -55,14 +55,22 @@ async def _open_session(session, sub, room_id: str, now: datetime):
 
 async def _close_open_sessions(session, sub_id: int, now: datetime):
     """Stamp ended_at on any open rows. Idempotent — safe on every check."""
-    res = await session.execute(
-        select(LiveSession).where(
-            LiveSession.subscription_id == sub_id,
-            LiveSession.ended_at.is_(None),
-        )
-    )
-    for o in res.scalars().all():
-        o.ended_at = now
+    await session.execute(update(LiveSession).where(
+        LiveSession.subscription_id == sub_id, LiveSession.ended_at.is_(None)
+    ).values(ended_at=now))
+
+
+def _tracking(platform):
+    match = Subscription.platform == platform
+    if platform == "tiktok":
+        match = or_(match, Subscription.platform.is_(None))
+    return match, Subscription.enabled.is_(True), Subscription.track_live.is_(True)
+
+
+def _current_account(sub_id, platform, handle, at):
+    return (Subscription.id == sub_id, Subscription.tiktok_username == handle,
+            *_tracking(platform),
+            or_(Subscription.last_checked_at.is_(None), Subscription.last_checked_at <= at))
 
 
 def card_of(sub: Subscription) -> CreatorCard:
@@ -82,20 +90,12 @@ class SubscriptionRepo:
 
     async def snapshot(self, platform: str) -> list[Creator]:
         async with async_session() as session:
-            conds = [Subscription.platform == platform]
-            if platform == "tiktok":
-                # NULL counts as tiktok so pre-platform rows keep polling.
-                conds.append(Subscription.platform.is_(None))
             result = await session.execute(
                 select(Subscription).options(load_only(
                     Subscription.id, Subscription.tiktok_username, Subscription.platform,
                     Subscription.is_live, Subscription.last_live_at, Subscription.last_room_id,
                     Subscription.last_notified_at, Subscription.first_not_found_at,
-                )).where(
-                    Subscription.enabled == True,  # noqa
-                    Subscription.track_live.is_(True),
-                    or_(*conds),
-                )
+                )).where(*_tracking(platform)).order_by(Subscription.id)
             )
             return [Creator(id=s.id, handle=s.tiktok_username,
                             platform=s.platform or "tiktok", is_live=bool(s.is_live),
@@ -104,11 +104,40 @@ class SubscriptionRepo:
                             first_not_found_at=s.first_not_found_at)
                     for s in result.scalars().all()]
 
-    async def check_in(self, sub_id: int, at: datetime) -> CreatorCard | None:
+    async def stamp_inconclusive(self, sub_id: int, handle: str, at: datetime, platform="tiktok") -> bool:
+        async with async_session() as session:
+            result = await session.execute(update(Subscription).where(
+                *_current_account(sub_id, platform, handle, at)
+            ).values(last_checked_at=at))
+            await session.commit()
+            return result.rowcount == 1
+
+    async def stamp_inconclusive_batch(self, rows: list[SweepRecord]) -> set[int]:
+        """Bound statement size and preserve each check's actual completion time."""
+        if len(rows) == 1:
+            row = rows[0]
+            ok = await self.stamp_inconclusive(row.sub_id, row.handle, row.created_at, row.platform)
+            return {row.sub_id} if ok else set()
+        stamped = set()
+        for start in range(0, len(rows), 100):
+            batch = rows[start:start + 100]
+            at = case({r.sub_id: r.created_at for r in batch}, value=Subscription.id)
+            async with async_session() as session:
+                ids = await session.scalars(update(Subscription).where(
+                    *_tracking(batch[0].platform),
+                    tuple_(Subscription.id, Subscription.tiktok_username).in_(
+                        [(r.sub_id, r.handle) for r in batch]),
+                    or_(Subscription.last_checked_at.is_(None), Subscription.last_checked_at <= at)
+                ).values(last_checked_at=at).returning(Subscription.id)
+                    .execution_options(synchronize_session=False))
+                stamped.update(ids.all())
+                await session.commit()
+        return stamped
+
+    async def check_in(self, sub_id: int, platform: str, handle: str, at: datetime) -> CreatorCard | None:
         async with async_session() as session:
             result = await session.scalars(
-                update(Subscription).where(Subscription.id == sub_id, Subscription.enabled.is_(True),
-                                           Subscription.track_live.is_(True))
+                update(Subscription).where(*_current_account(sub_id, platform, handle, at))
                 .values(last_checked_at=at).returning(Subscription)
             )
             sub = result.one_or_none()
@@ -136,14 +165,16 @@ class SubscriptionRepo:
                 sub.first_not_found_at = None  # clean read clears streak
                 await session.commit()
 
-    async def mark_offline(self, sub_id: int, at: datetime) -> None:
+    async def mark_offline(self, sub_id: int, platform: str, handle: str, at: datetime) -> bool:
         async with async_session() as session:
-            sub = await session.get(Subscription, sub_id)
-            if sub is None:
-                return
-            sub.is_live = False
-            await _close_open_sessions(session, sub.id, at)
+            result = await session.execute(update(Subscription).where(
+                *_current_account(sub_id, platform, handle, at)
+            ).values(last_checked_at=at, is_live=False, first_not_found_at=None))
+            if result.rowcount != 1:
+                return False
+            await _close_open_sessions(session, sub_id, at)
             await session.commit()
+            return True
 
     async def mark_seen_live(self, sub_id: int, platform: str, handle: str,
                              room_id: str, at: datetime) -> None:

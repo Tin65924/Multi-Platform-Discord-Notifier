@@ -68,13 +68,13 @@ async def run_platform_sweep(
     clock=None,
     config: SweepConfig | None = None,
 ) -> dict:
-    """Run one full platform sweep. Returns {checked, notified, order}."""
+    """Run one full platform sweep and report coverage, deliveries and poll order."""
     cfg = config or SweepConfig()
     now_clock = clock or UtcClock()
 
     creators = await repo.snapshot(cfg.platform)
     if not creators:
-        return {"checked": 0, "notified": 0, "order": []}
+        return {"checked": 0, "notified": 0, "order": [], "inconclusive": 0}
     by_handle = {c.handle: c for c in creators}
     usernames = _sort_live_first(creators)
     order = list(usernames)
@@ -110,7 +110,27 @@ async def run_platform_sweep(
         duration_ms = int((time.monotonic() - t0) * 1000)
         now = now_clock.now()
 
-        card = await repo.check_in(by_handle[username].id, now)
+        if result.outcome == CheckOutcome.INCONCLUSIVE:
+            sub_id = by_handle[username].id
+            pending.append(SweepRecord(cfg.platform, username, sub_id, None,
+                                       result.reason or "check_failed", False,
+                                       result.room_id, f"inconclusive:{result.reason or 'check_failed'}",
+                                       duration_ms, now))
+            await pace(t0)
+            continue
+
+        if result.outcome == CheckOutcome.OFFLINE:
+            sub_id = by_handle[username].id
+            if await repo.mark_offline(sub_id, cfg.platform, username, now):
+                room_cache.pop(cfg.cache_prefix + username, None)
+                detail = "offline" if result.reason is None else f"error:{result.reason}"
+                pending.append(SweepRecord(cfg.platform, username, sub_id, False,
+                                           result.reason, False, result.room_id,
+                                           detail, duration_ms, now))
+            await pace(t0)
+            continue
+
+        card = await repo.check_in(by_handle[username].id, cfg.platform, username, now)
         if card is None:
             await pace(t0)
             continue  # removed mid-sweep
@@ -124,16 +144,8 @@ async def run_platform_sweep(
             await pace(t0)
             continue
 
-        if card.first_not_found_at is not None and result.outcome in (CheckOutcome.LIVE, CheckOutcome.OFFLINE):
+        if card.first_not_found_at is not None and result.outcome == CheckOutcome.LIVE:
             await repo.clear_not_found(card.id)  # clean read clears the streak
-
-        if result.outcome == CheckOutcome.INCONCLUSIVE:
-            pending.append(SweepRecord(cfg.platform, username, card.id, None,
-                                       result.reason or "check_failed", False,
-                                       result.room_id, f"inconclusive:{result.reason or 'check_failed'}",
-                                       duration_ms, now))
-            await pace(t0)
-            continue
 
         if result.outcome == CheckOutcome.LIVE:
             room_id = result.room_id or fallback_of(username)
@@ -160,7 +172,22 @@ async def run_platform_sweep(
                 await pace(t0)
                 continue
 
-            # Fresh live: avatar refresh, embed, session-notified guard, send.
+            # Skip optional profile and payload work for a paused or delivered room.
+            if not notify_on:
+                await repo.record_live(card.id, cfg.platform, username, room_id, now, False)
+                pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
+                                           False, room_id, "live but notifications paused",
+                                           duration_ms, now))
+                await pace(t0)
+                continue
+            sess = await sessions.ensure_open(card.id, cfg.platform, username, room_id, now)
+            if sess.notified:
+                await repo.mark_seen_live(card.id, cfg.platform, username, room_id, now)
+                pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
+                                           False, room_id, "already notified this room",
+                                           duration_ms, now))
+                await pace(t0)
+                continue
             if profiles is not None:
                 try:
                     prof = await profiles.fetch(username)
@@ -173,20 +200,11 @@ async def run_platform_sweep(
             embeds = payload.get("embeds") or []
             image_present = bool(embeds and (embeds[0].get("image") or {}).get("url"))
             logger.info("live notification image user=%s platform=%s image_present=%s", username, cfg.platform, image_present)
-            sess = await sessions.ensure_open(card.id, cfg.platform, username, room_id, now)
-            if sess.notified:
-                await repo.mark_seen_live(card.id, cfg.platform, username, room_id, now)
-                pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
-                                           False, room_id, "already notified this room",
-                                           duration_ms, now))
-                await pace(t0)
-                continue
             ok = False
-            if notify_on:
-                try:
-                    ok = await notifier.send(payload)
-                except Exception as e:
-                    logger.debug(f"notify send failed user={username} err={type(e).__name__}")
+            try:
+                ok = await notifier.send(payload)
+            except Exception as e:
+                logger.warning("notify send failed user=%s err=%s", username, type(e).__name__)
             await repo.record_live(card.id, cfg.platform, username, room_id, now, ok)
             if ok:
                 notified += 1
@@ -195,20 +213,14 @@ async def run_platform_sweep(
                 pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
                                            True, room_id, "notified", duration_ms, now))
             else:
-                detail = ("live but notifications paused" if not notify_on
-                          else "live — webhook failed")
+                detail = "live — webhook failed"
                 pending.append(SweepRecord(cfg.platform, username, card.id, True, None,
                                            False, room_id, detail, duration_ms, now))
-        else:  # OFFLINE
-            await repo.mark_offline(card.id, now)
-            room_cache.pop(cfg.cache_prefix + username, None)
-            # NOTE: warm client reuse — no evict on the hot path (OOM fix, kept).
-            detail = "offline" if result.reason is None else f"error:{result.reason}"
-            pending.append(SweepRecord(cfg.platform, username, card.id, False,
-                                       result.reason, False, result.room_id,
-                                       detail, duration_ms, now))
-
         await pace(t0)
 
+    uncertain = [r for r in pending if r.is_live is None]
+    if uncertain:
+        stamped = await repo.stamp_inconclusive_batch(uncertain)
+        pending = [r for r in pending if r.is_live is not None or r.sub_id in stamped]
     await sink.flush(pending)
-    return {"checked": checked, "notified": notified, "order": order}
+    return {"checked": checked, "notified": notified, "order": order, "inconclusive": len(uncertain)}

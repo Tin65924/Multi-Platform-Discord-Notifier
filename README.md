@@ -16,9 +16,8 @@ Multi-platform LIVE → Discord notifier (TikTok, YouTube, Kick; Twitch stored, 
    - Platform keys as needed: `KICK_CLIENT_ID/SECRET`, `TWITCH_CLIENT_ID/SECRET`, `YOUTUBE_API_KEY`, `TIKTOK_SESSION_ID`
    - Leave `TT_COOKIE_PROVIDER=off` on Render (no browsers installed)
 4. Deploy -> open `https://your-app.onrender.com/` -> log in as superadmin -> Defaults tab -> save webhook.
-5. Keep alive + force sweeps (cron-job.org):
-   - `GET https://your-app.onrender.com/health` every 14 min (no auth)
-   - `GET https://your-app.onrender.com/api/cron/poll` every 5 min (skips if a sweep is already running). Set `CRON_SECRET` in Render env and append `?secret=...` to enable the trigger. Without a secret, external sweeps return 403. The internal polling loop still runs.
+5. Schedule one unauthenticated `GET https://your-app.onrender.com/health` every 5 minutes. At this cadence a single job runs 288 times a day. It checks the running tasks without querying the database or initiating a sweep. Inspect the JSON `status` as well as the HTTP response. A stopped LIVE task or a stopped, enabled upload task returns `degraded` with HTTP 200. A running task alone cannot prove that TikTok is responding.
+   - The internal polling loop runs independently. An external `/api/cron/poll` is optional, requires `CRON_SECRET`, and can add extra platform traffic. Avoid scheduling both for keep-alive.
 
 First deploy runs DB migrations automatically (`init_db`): creates tables, backfills the `platform` column, and swaps the handle-unique index for the composite `(platform, handle)` one. Safe to redeploy — all steps are idempotent.
 
@@ -67,8 +66,9 @@ Livestream and Uploads can be selected independently when adding or editing a Ti
 - `TIKTOK_UPLOAD_MODE=observe` discovers posts without sending. Set `off` to stop upload checks.
 - For direct delivery, configure a separate Discord webhook in Render as `TIKTOK_UPLOAD_WEBHOOK_URL`, and restart. Delivery is the default when the mode is unset. An explicit `observe` or `off` setting must be changed to `deliver` to send alerts. Keep the livestream webhook in Dashboard Defaults or `DASHBOARD_WEBHOOK_URL`. Different tokens for the same webhook ID are still the same destination. With a [Cloudflare relay](worker/README.md), configure both Discord webhook URLs on the Worker. Both automatic and test uploads select its upload destination. The global notification pause applies to uploads as well.
 - Compare observed uploads with real creator posts from the deployment before switching to delivery. Review `feed_unverified`, `date_unverified`, `observed`, and `outside_window` in sweep logs. Mode changes, creator changes, initial discovery and gaps over 15 minutes establish silent baselines.
-- A newly visible video must belong to the same numeric creator ID and have a video-detail publication time strictly after the previous healthy check and no later than the current one. Reordered, pinned, undated, delayed or private posts can be skipped. Public embeds are a limited selection and can change or be blocked.
-- The `upload_notices` table records verified candidates by unique video ID. A delivery claim commits before the HTTP POST. A crash, timeout, rejection or ambiguous response never triggers an automatic resend. This favors a missed alert over a duplicate. Enablement never replays observation history.
+- A newly visible video must belong to the same numeric creator ID, have a verified publication time after the start of continuous coverage, be no more than 15 minutes old and satisfy the Playtopia text check. This allows late appearances in public embeds. Only the current selection and up to 80 recent IDs are retained for recognizing rotating pins. Pending date checks expire separately, measured from the preceding successful feed check. Embeds can omit posts and are sometimes blocked.
+- The `upload_notices` table records verified candidates by unique video ID. A delivery claim commits before the HTTP POST. Only a confirmed Discord rate limit permits another attempt after a POST, subject to the original expiry. A crash, timeout, rejection or ambiguous response never triggers an automatic resend. Enablement never replays observation history.
+- Check `tiktok_429` per upload sweep for TikTok throttling, including video details. After three consecutive HTTP 400 feed responses, only that creator may skip one scheduled check. Pending candidates bypass the skip. LIVE logs show `inconclusive` in the same TikTok, YouTube and Kick order as `checked`. An inconclusive result preserves the previous LIVE state.
 
 To run the accelerated offline soak in PowerShell:
 

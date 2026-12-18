@@ -31,8 +31,16 @@ router = APIRouter()
 
 @router.get("/subscriptions")
 async def list_subs(session: AsyncSession = Depends(get_session), user=Depends(require_admin)):
-    result = await session.execute(select(Subscription).order_by(Subscription.platform, Subscription.tiktok_username))
-    subs = result.scalars().all()
+    # Dashboard polling never needs the upload checkpoint or profile identifiers.
+    result = await session.execute(select(
+        Subscription.id, Subscription.platform, Subscription.tiktok_username, Subscription.label,
+        Subscription.is_live, Subscription.author_name, Subscription.discord_username,
+        Subscription.discord_user_id, Subscription.image_url, Subscription.image_mime,
+        Subscription.avatar_url, Subscription.color, Subscription.last_checked_at,
+        Subscription.last_notified_at, Subscription.enabled, Subscription.track_live,
+        Subscription.track_uploads,
+    ).order_by(Subscription.platform, Subscription.tiktok_username))
+    subs = result.all()
     return [
         {
             "id": s.id,
@@ -304,6 +312,8 @@ async def send_test_upload(sub_id: int, session: AsyncSession = Depends(get_sess
             try:
                 async with asyncio.timeout(40):
                     vid = await uploads.latest_public_video(client, handle, owner)
+            except uploads.MissingPlaytopia:
+                raise HTTPException(409, "Could not verify Playtopia in the latest upload’s title, caption or hashtags. Nothing was sent.")
             except uploads.PAGE_ERRORS:
                 raise HTTPException(502, "TikTok could not confirm the latest public upload. Nothing was sent.")
             if not vid:
@@ -335,11 +345,19 @@ async def send_test_upload(sub_id: int, session: AsyncSession = Depends(get_sess
         _upload_tests_in_progress.discard(sub_id)
 
 
+async def _require_live_playtopia(sub):
+    if (sub.platform or "tiktok").lower() == "tiktok" and settings.TIKTOK_LIVE_TITLE_MODE == "enforce":
+        info = await checker.is_live(sub.tiktok_username)
+        if not info.is_live or title_eligibility(info.live_title) != "match":
+            raise HTTPException(409, "Could not verify Playtopia in the current TikTok LIVE title or description. Nothing was sent.")
+
+
 @router.post("/subscriptions/{sub_id}/test")
 async def test_webhook(sub_id: int, session: AsyncSession = Depends(get_session), user=Depends(require_admin)):
     sub = await session.get(Subscription, sub_id)
     if not sub:
         raise HTTPException(404, "Not found")
+    await _require_live_playtopia(sub)
     gs = await session.get(GlobalSettings, 1)
     webhook_url, ping, msg, everyone, image, color = _webhook_cfg(gs)
     if not live_destination_ready(webhook_url):
@@ -363,10 +381,7 @@ async def force_notify(sub_id: int, session: AsyncSession = Depends(get_session)
     sub = await session.get(Subscription, sub_id)
     if not sub:
         raise HTTPException(404, "Not found")
-    if (sub.platform or "tiktok").lower() == "tiktok" and settings.TIKTOK_LIVE_TITLE_MODE == "enforce":
-        info = await checker.is_live(sub.tiktok_username)
-        if not info.is_live or title_eligibility(info.live_title) != "match":
-            raise HTTPException(409, "TikTok LIVE and a title containing Playtopia could not be confirmed. Nothing was sent.")
+    await _require_live_playtopia(sub)
     gs = await session.get(GlobalSettings, 1)
     webhook_url, ping, msg, everyone, image, color = _webhook_cfg(gs)
     if not live_destination_ready(webhook_url):

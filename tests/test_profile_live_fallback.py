@@ -9,6 +9,28 @@ import pytest
 from app.infrastructure.checkers import tiktok as tt
 
 
+def test_avatar_stream_stops_and_closes_at_profile_limit(monkeypatch):
+    class Oversized(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(65):
+                yield b"x" * 32768
+            pytest.fail("continued reading an oversized profile")
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        stream = Oversized()
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(tt, "_profile_http", lambda: client)
+            assert await tt.fetch_tiktok_profile("creator") is None
+            assert stream.closed
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("identity,room,alive,expected", [
     ("creator", "123456789", True, "123456789"),
     ("other", "123456789", True, None),
